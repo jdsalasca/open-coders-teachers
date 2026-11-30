@@ -560,6 +560,13 @@ def parse_args() -> argparse.Namespace:
         metavar="RUTA",
         help="audita un proyecto externo detectado por manifiesto",
     )
+    parser.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        metavar="REGLA",
+        help="ignora una regla concreta (repetible); queda registrado en la salida",
+    )
     group.add_argument(
         "--skip",
         nargs="?",
@@ -604,7 +611,10 @@ def finish(status: int) -> int:
         print("\nFalta una herramienta. Instalala y reintenta (ver README).")
         return 2
     if status == 1:
-        print("\nProblemas de lint. Arreglo automatico: python tools/lint.py --fix")
+        print("\n[BLOQUEADO] Hay problemas de lint.")
+        print("  - Arreglo automatico: python tools/lint.py --fix")
+        print('  - Para continuar sin arreglar (commit): python tools/lint.py --skip "motivo"')
+        print("  - En --validate, para ignorar una regla: --ignore <regla>")
         return 1
     print("\nTodo limpio.")
     return 0
@@ -652,12 +662,25 @@ def run_languages(
 def finish_validate(args: argparse.Namespace, status: int, violations: list[Violation]) -> int:
     """Cierra el modo --validate en texto o JSON."""
     violations = dedupe(violations)
+    ignored_rules = {rule for rule in (args.ignore or []) if rule}
+    ignored = [violation for violation in violations if violation.rule in ignored_rules]
+    if ignored:
+        violations = [violation for violation in violations if violation.rule not in ignored_rules]
     status = max(status, 1 if violations else 0)
     if args.json:
-        print(render_json(violations))
+        print(render_json(violations, sorted(ignored_rules)))
         return status
     print("\n== validacion ==")
     print(render_text(violations))
+    if ignored:
+        print(f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de {', '.join(sorted(ignored_rules))}")
+    if violations:
+        counts: dict[str, int] = {}
+        for violation in violations:
+            counts[violation.rule] = counts.get(violation.rule, 0) + 1
+        summary = ", ".join(f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1]))
+        print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
+        print("  - Para continuar: --ignore <regla> (repetible) o --skip \"motivo\" en el commit")
     return finish(status)
 
 
@@ -730,7 +753,9 @@ def external_mode(args: argparse.Namespace) -> int | None:
     base = base_ref(args)
     if args.validate or base:
         if target.is_dir():
-            return portable_validate(target, args.fix or args.unsafe, args.json, base)
+            return portable_validate(
+                target, args.fix or args.unsafe, args.json, base, args.ignore, args.staged
+            )
         print("[X] --validate/--base externo necesita una carpeta de proyecto")
         return 2
     if len(args.files) == 1 and target.is_dir():
@@ -1128,7 +1153,14 @@ def run_mode(args: argparse.Namespace) -> int:
     base = base_ref(args)
     if args.project:
         if args.validate or base:
-            return portable_validate(Path(args.project), args.fix or args.unsafe, args.json, base)
+            return portable_validate(
+                Path(args.project),
+                args.fix or args.unsafe,
+                args.json,
+                base,
+                args.ignore,
+                args.staged,
+            )
         return portable(Path(args.project), args.fix or args.unsafe)
     external = external_mode(args)
     if external is not None:

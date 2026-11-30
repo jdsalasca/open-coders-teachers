@@ -188,6 +188,45 @@ el árbol de trabajo; `staged_guard` rechaza archivos con cambios sin stagear. U
 cambio de configuración amplía el alcance al proyecto completo. El hook es una
 ayuda: el check obligatorio es CI.
 
+## Perfil estricto, `--ignore` y bloqueo
+
+El perfil **estricto es el default**: es el que corre en la revisión de PRs y en
+el hook de commit. En Go agrega `bodyclose`, `forcetypeassert`, `nilerr`,
+`nilnil`, `noctx`, `contextcheck`, `containedctx`, `gocognit`, `maintidx`,
+`errname`, `exhaustive`, `musttag`, `predeclared`, `usestdlibvars` y
+`nolintlint`. En Rust suma `panic`, `todo`, `unimplemented`, `dbg_macro` e
+`indexing_slicing` a `unwrap`/`expect`.
+
+Cuando el gate bloquea, lo dice explícito y con la salida:
+
+```
+[BLOQUEADO] 3 hallazgo(s): gocognit(2), forcetypeassert(1)
+  - Para continuar: --ignore <regla> (repetible) o --skip "motivo" en el commit
+```
+
+`--ignore <regla>` (repetible) saca esa regla del veredicto, pero **queda
+registrada** en la salida de texto y en el JSON:
+
+```json
+{ "ignored_rules": ["gocognit"], "continue_hint": "Puedes continuar: ..." }
+```
+
+Así el agente sabe que puede seguir y el humano puede auditar qué se ignoró.
+
+El hook global (`~/.config/git/hooks/pre-commit`) aplica el gate a los proyectos
+bajo `~/Documents/meli_projects` que no traen su propio `tools/lint.py`:
+
+```bash
+python tools/lint.py --validate --staged --project <repo>
+```
+
+Corre con timeout de 180 s para que un linter colgado no bloquee el commit. Para
+un caso justificado, el escape es de un solo uso y queda avisado:
+
+```bash
+echo "motivo" > .git/teachers-skip && git commit ...
+```
+
 ## Testing y TDD
 
 Primero el test que falla, después el código que lo hace pasar. El runner

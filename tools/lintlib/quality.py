@@ -1016,22 +1016,25 @@ def render_text(violations: list[Violation]) -> str:
     return "\n".join(lines)
 
 
-def render_json(violations: list[Violation]) -> str:
+def render_json(violations: list[Violation], ignored: list[str] | None = None) -> str:
     """Reporte estructurado para agentes."""
     ordered = sorted(
         violations, key=lambda item: (item.path, item.line, item.column, item.category)
     )
-    return json.dumps(
-        {
-            "ok": not violations,
-            "total": len(violations),
-            "summary": summary(violations),
-            "by_action": summary_by_action(violations),
-            "violations": [
-                {**asdict(violation), "action": action_of(violation)}
-                for violation in ordered
-            ],
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
+    payload = {
+        "ok": not violations,
+        "total": len(violations),
+        "summary": summary(violations),
+        "by_action": summary_by_action(violations),
+        "violations": [
+            {**asdict(violation), "action": action_of(violation)}
+            for violation in ordered
+        ],
+    }
+    if ignored:
+        payload["ignored_rules"] = sorted(ignored)
+        payload["continue_hint"] = (
+            "Puedes continuar: las reglas ignoradas no bloquean. "
+            "Para destrabar un commit usa --skip \"motivo\"."
+        )
+    return json.dumps(payload, ensure_ascii=False, indent=2)

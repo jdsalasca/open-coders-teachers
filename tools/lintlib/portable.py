@@ -322,6 +322,8 @@ def rust_project(project: Project, fix: bool) -> int:
         "clippy::unimplemented",
         "-D",
         "clippy::dbg_macro",
+        "-D",
+        "clippy::indexing_slicing",
     ]
     return max(status, show(*exec_external(clippy, project.folder), "sin hallazgos"))
 

@@ -22,6 +22,7 @@ from lintlib.common import (
     Command,
     changed_files,
     exec_external,
+    git_files,
     relative,
 )
 from lintlib.portable import (
@@ -623,7 +624,14 @@ def collect(
     return status, quality.dedupe(violations), warnings
 
 
-def portable_validate(path: Path, fix: bool, as_json: bool, base: str | None = None) -> int:
+def portable_validate(
+    path: Path,
+    fix: bool,
+    as_json: bool,
+    base: str | None = None,
+    ignore: list[str] | None = None,
+    staged: bool = False,
+) -> int:
     """Audita un proyecto externo y reporta violaciones por archivo."""
     root = path.resolve()
     if not root.is_dir():
@@ -640,6 +648,24 @@ def portable_validate(path: Path, fix: bool, as_json: bool, base: str | None = N
             print(quality.render_json([]))
         return early
     status, violations, warnings = collect(projects, root, fix)
+    if staged:
+        staged_files = git_files(
+            "diff", "--name-only", "--cached", "--diff-filter=ACMR", root=root
+        )
+        if staged_files is None:
+            print(f"[X] git no pudo leer el indice de {root}.")
+            return 2
+        staged_set = {name for name in staged_files if (root / name).exists()}
+        if not staged_set:
+            print("Sin cambios en el indice.")
+            return 0
+        violations = [violation for violation in violations if violation.path in staged_set]
+        status = 2 if status == 2 else (1 if violations else 0)
+        warnings = []
+    ignored_rules = {rule for rule in (ignore or []) if rule}
+    ignored = [violation for violation in violations if violation.rule in ignored_rules]
+    if ignored:
+        violations = [violation for violation in violations if violation.rule not in ignored_rules]
     if changed is not None:
         violations = [
             violation
@@ -650,12 +676,30 @@ def portable_validate(path: Path, fix: bool, as_json: bool, base: str | None = N
         warnings = []
     else:
         status = max(status, 1 if violations else 0)
+    # Una herramienta ausente no debe tapar un hallazgo real: si hay violaciones,
+    # el gate bloquea igual (y el aviso de herramienta queda en la salida).
+    if status == 2 and violations:
+        status = 1
     if as_json:
-        print(quality.render_json(violations))
+        print(quality.render_json(violations, sorted(ignored_rules)))
         return status
     suffix = f" (base {base})" if base else ""
     print(f"\n== validacion externa: {root.name}{suffix} ==")
     for warning in warnings:
         print(f"  aviso: {warning}")
     print(quality.render_text(violations))
+    if ignored:
+        print(
+            f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de "
+            f"{', '.join(sorted(ignored_rules))}"
+        )
+    if violations:
+        counts: dict[str, int] = {}
+        for violation in violations:
+            counts[violation.rule] = counts.get(violation.rule, 0) + 1
+        summary = ", ".join(
+            f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1])
+        )
+        print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
+        print('  - Para continuar: --ignore <regla> (repetible) o --skip "motivo" en el commit')
     return finish(status)

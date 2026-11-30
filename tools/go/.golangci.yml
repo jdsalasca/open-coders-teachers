@@ -1,9 +1,12 @@
 version: "2"
 
-# Baseline portable: sin reglas de capas (cada proyecto declara las suyas).
+# Perfil estricto por defecto: lo que corre en PRs y en el hook de commit.
+# Las reglas marcadas "ruidosas" quedan fuera a proposito (gochecknoglobals,
+# ireturn, err113, interfacebloat, depguard): castigan codigo correcto.
 linters:
   default: none
   enable:
+    # base
     - errcheck
     - govet
     - ineffassign
@@ -21,6 +24,24 @@ linters:
     - gosec
     - errorlint
     - modernize
+    # defensa: fallos silenciosos y fugas
+    - bodyclose          # http.Response.Body sin cerrar
+    - forcetypeassert    # x.(T) sin ok -> panic
+    - nilerr             # if err != nil { return nil }
+    - nilnil             # return nil, nil
+    - noctx              # request HTTP sin context
+    - contextcheck       # context que no se propaga
+    - containedctx       # context guardado en struct
+    # tamano y legibilidad
+    - gocognit           # complejidad cognitiva (cyclop es solo ciclomatica)
+    - maintidx           # indice de mantenibilidad
+    # contrato y errores
+    - errname
+    - exhaustive         # switch sobre enum sin default
+    - musttag            # struct serializado sin tags
+    - predeclared        # sombrea builtins
+    - usestdlibvars
+    - nolintlint         # //nolint sin explicacion
   settings:
     funlen:
       lines: 40
@@ -29,6 +50,10 @@ linters:
       line-length: 100
     cyclop:
       max-complexity: 8
+    gocognit:
+      min-complexity: 8
+    maintidx:
+      under: 20
     dupl:
       threshold: 100
     revive:
@@ -47,7 +72,11 @@ linters:
           - funlen
           - lll
           - cyclop
+          - gocognit
           - errcheck
+          - forcetypeassert
+          - maintidx
+          - dupl
 
 formatters:
   enable:

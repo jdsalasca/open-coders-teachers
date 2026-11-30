@@ -66,6 +66,21 @@ class Lang:
 
 GO_RACE = () if sys.platform == "win32" else ("-race",)
 
+# Lints de clippy que vienen apagados por defecto y son los que atajan el fallo
+# silencioso. unwrap/expect ya los cubre la regla propia ``rust-unwrap``.
+RUST_STRICT_LINTS = (
+    "-D",
+    "clippy::panic",
+    "-D",
+    "clippy::todo",
+    "-D",
+    "clippy::unimplemented",
+    "-D",
+    "clippy::dbg_macro",
+    "-D",
+    "clippy::indexing_slicing",
+)
+
 LANGS = (
     Lang(
         name="python",
@@ -295,6 +310,7 @@ LANGS = (
                     "--",
                     "-D",
                     "warnings",
+                    *RUST_STRICT_LINTS,
                 ],
                 (".rs",),
                 takes_files=False,
@@ -307,6 +323,7 @@ LANGS = (
                     "--",
                     "-D",
                     "warnings",
+                    *RUST_STRICT_LINTS,
                 ),
                 report="clippy-json",
             ),
