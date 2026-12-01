@@ -130,6 +130,8 @@ lo que introduce el cambio; el reporte completo lista la deuda previa.
 Además de los contratos, el baseline marca:
 
 - `catch` vacíos o que descartan el error en silencio.
+- comparaciones `== null`/`!= null` en Java: la convención usa `Objects.isNull`/
+  `Objects.nonNull` con import estático (los strings y comentarios no cuentan).
 - `Collectors.toMap` sin función de merge (clave duplicada = excepción).
 - `toLowerCase`/`toUpperCase` sin `Locale` explícito.
 - estado estático mutable (campos, colecciones y `export let`).

@@ -2120,6 +2120,53 @@ def test_test_quality_assert_real() -> None:
     check(not any(violation.rule == "test-sin-assert" for violation in found), str(found))
 
 
+def test_java_comparacion_null() -> None:
+    """== null y != null se reportan; strings, comentarios y lambdas no."""
+    java = """package app;
+
+import static java.util.Objects.isNull;
+
+class A {
+  void f(String x) {
+    if (x == null) { return; }
+    if (null != x) { return; }
+    if (x != null && !x.isEmpty()) { run(); }
+    String s = "x == null";
+    // if (x == null) {}
+    /* x != null */
+    if (isNull(x)) { return; }
+    list.stream().filter(item -> item != null).count();
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "src/main/java/app/A.java"
+        path.parent.mkdir(parents=True)
+        path.write_text(java, encoding="utf-8")
+        found = [
+            violation
+            for file in java_quality.scan(root)
+            for violation in java_quality.strict_violations(file)
+        ]
+
+    reglas = sorted(
+        (violation.line, violation.rule)
+        for violation in found
+        if violation.rule in {"comparacion-null", "null-lambda"}
+    )
+    check(
+        reglas
+        == [
+            (7, "comparacion-null"),
+            (8, "comparacion-null"),
+            (9, "comparacion-null"),
+            (14, "null-lambda"),
+        ],
+        str(reglas),
+    )
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):

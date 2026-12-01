@@ -53,6 +53,7 @@ TRANSACTIONAL_CONTROLLER = Rule("capas", "transaccional-en-controller")
 STRING_FORMAT = Rule("calidad", "string-format")
 OPTIONAL_PRESENT = Rule("calidad", "optional-is-present")
 NULL_LAMBDA = Rule("calidad", "null-lambda")
+NULL_COMPARISON = Rule("calidad", "comparacion-null")
 OBJECTMAPPER_MANUAL = Rule("calidad", "serializador-manual")
 DOONNEXT_SIDE_EFFECT = Rule("calidad", "doonnext-side-effect")
 MOCK_WITHOUT_EXTENSION = Rule("tests", "mockito-sin-extendwith")
@@ -377,6 +378,7 @@ SECRET_RE = re.compile(
     r'(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b\s*=\s*"([^"\n]{6,})"'
 )
 RANDOM_RE = re.compile(r"\bMath\s*\.\s*random\s*\(")
+NULL_COMPARISON_RE = re.compile(r"(?:==|!=)\s*null\b|\bnull\s*(?:==|!=)")
 SENSITIVE_NAME_RE = re.compile(r"(?i)(token|secret|password|session|nonce)")
 DOONNEXT_RE = re.compile(
     r"\.\s*doOnNext\s*\(\s*\w+\s*->\s*[^)]*\.(?:add|set|put|remove|sort|clear)\s*\("
@@ -505,9 +507,71 @@ def _sensitive_random_violations(file: JavaFile) -> list[quality.Violation]:
     )
 
 
+def _java_code(text: str) -> str:
+    """Codigo Java sin comentarios ni literales, conservando los saltos de linea.
+
+    Asi una comparacion dentro de un string o de un comentario no se reporta, y
+    las lineas del hallazgo siguen siendo las del archivo original.
+    """
+    out: list[str] = []
+    index = 0
+    size = len(text)
+    while index < size:
+        if text.startswith('"""', index):
+            end = text.find('"""', index + 3)
+            end = size if end < 0 else end + 3
+            out.append("".join("\n" if item == "\n" else " " for item in text[index:end]))
+            index = end
+            continue
+        if text[index] in {'"', "'"}:
+            quote = text[index]
+            end = index + 1
+            while end < size and text[end] != quote:
+                end += 2 if text[end] == "\\" else 1
+            out.append(" ")
+            index = min(end, size - 1) + 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            end = size if end < 0 else end
+            out.append(" " * (end - index))
+            index = end
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            end = size if end < 0 else end + 2
+            out.append("".join("\n" if item == "\n" else " " for item in text[index:end]))
+            index = end
+            continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def _null_comparison_violations(file: JavaFile) -> list[quality.Violation]:
+    """Comparaciones directas con null: la convencion usa Objects.isNull/nonNull."""
+    code = _java_code(file.text)
+    out: list[quality.Violation] = []
+    for match in NULL_COMPARISON_RE.finditer(code):
+        before = code[max(0, match.start() - 40) : match.start()]
+        if re.search(r"->\s*\w+\s*$", before):
+            # El predicado tiene su propia regla (null-lambda).
+            continue
+        out.append(
+            _path_violation(
+                file.relative,
+                _line(code, match.start()),
+                NULL_COMPARISON,
+                "compara con isNull(x)/nonNull(x) e importa java.util.Objects de forma estatica",
+            )
+        )
+    return out
+
+
 def strict_violations(file: JavaFile) -> list[quality.Violation]:
     """Reglas de exigencia que no cubre ninguna herramienta externa."""
     out: list[quality.Violation] = _annotation_violations(file)
+    out.extend(_null_comparison_violations(file))
     out.extend(_first_hits(file, FIRST_HIT_RULES))
     out.extend(_secret_violations(file))
     out.extend(_sensitive_random_violations(file))
