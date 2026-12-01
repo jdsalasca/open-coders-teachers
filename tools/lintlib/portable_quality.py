@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -419,6 +420,7 @@ def go_violations(project: Project, root: Path, fix: bool) -> tuple[int, list[qu
         *architecture.analyze(project.folder, "go"),
         *test_quality.analyze(project.folder, "go"),
         *abstractions.analyze(project.folder, "go"),
+        *routine_violations(project, root, "go"),
     ]
     status = max(status, 1 if extra else 0)
     out.extend(prefixed(extra, project_prefix(project, root)))
@@ -443,6 +445,7 @@ def python_violations(
         *architecture.analyze(project.folder, "python"),
         *test_quality.analyze(project.folder, "python"),
         *abstractions.analyze(project.folder, "python"),
+        *routine_violations(project, root, "python"),
     ]
     status = max(status, 1 if extra else 0)
     out.extend(prefixed(extra, project_prefix(project, root)))
@@ -562,11 +565,129 @@ def validate_project(
     status, _ = portable_size(project)
     violations = size_violations(project, root) if status else []
     project_status, found = project_violations(project, root, fix)
+    fmt_status, formatted = formatter_violations(project, root, fix)
     return (
-        max(status, project_status),
-        [*violations, *found],
+        max(status, project_status, fmt_status),
+        [*violations, *found, *formatted],
         project_warnings(project, root),
     )
+
+
+def _format_failure(prefix: str, tool: str, output: str) -> tuple[int, list[quality.Violation]]:
+    """Hallazgo de formato con el detalle del formatter."""
+    detail = _last_line(output)
+    return 1, [
+        quality.Violation(
+            prefix or ".",
+            1,
+            1,
+            "formato",
+            "formato",
+            f"{tool} rechazo el formato: {detail}",
+            "formatter",
+            True,
+        )
+    ]
+
+
+def _format_python(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
+    """Ruff Format sobre los archivos del proyecto."""
+    files = relative([path for path in project.files if path.endswith(".py")], project.folder)
+    base = ["format", "--config", str(TOOLS / "python" / "ruff.toml")]
+    code, output = exec_external(
+        ["ruff", *base, *([] if fix else ["--check"]), *files], project.folder
+    )
+    if code is None:
+        return 2, []
+    if code == 0:
+        return 0, []
+    return _format_failure(project_prefix(project, root), "ruff format", output)
+
+
+def _format_go(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
+    """gofmt: lista de archivos que cambiarian."""
+    files = relative([path for path in project.files if path.endswith(".go")], project.folder)
+    code, output = exec_external(["gofmt", "-w" if fix else "-l", *files], project.folder)
+    if code is None:
+        return 2, []
+    if fix or code != 0 or not output.strip():
+        return (1 if code else 0), []
+    prefix = project_prefix(project, root)
+    return 1, [
+        quality.Violation(
+            f"{prefix}/{name}" if prefix else name,
+            1,
+            1,
+            "formato",
+            "formato",
+            "gofmt cambiaria este archivo; corre --fix",
+            "formatter",
+            True,
+        )
+        for name in (line.strip() for line in output.splitlines())
+        if name
+    ]
+
+
+def _format_node(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
+    """Prettier local del proyecto, si esta declarado."""
+    if not (project.folder / "node_modules" / ".bin" / "prettier").is_file():
+        return 2, []
+    code, output = _run_native(
+        NativeCommand(
+            "prettier",
+            ("./node_modules/.bin/prettier", "--write" if fix else "--check", "."),
+        ),
+        project.folder,
+    )
+    if code is None:
+        return 2, []
+    if code == 0:
+        return 0, []
+    return _format_failure(project_prefix(project, root), "prettier", output)
+
+
+def _format_java(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
+    """Spotless de Maven, solo si el pom lo declara."""
+    pom = project.folder / "pom.xml"
+    if not pom.is_file() or "spotless-maven-plugin" not in pom.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        return 2, []
+    goal = "spotless:apply" if fix else "spotless:check"
+    code, output = exec_external(["mvn", "-q", "-B", goal], project.folder)
+    if code is None:
+        return 2, []
+    if code == 0:
+        return 0, []
+    return _format_failure(project_prefix(project, root), "spotless", output)
+
+
+def _format_rust(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
+    """Rustfmt via cargo fmt."""
+    code, output = exec_external(["cargo", "fmt", *([] if fix else ["--check"])], project.folder)
+    if code is None:
+        return 2, []
+    if code == 0:
+        return 0, []
+    return _format_failure(project_prefix(project, root), "cargo fmt", output)
+
+
+FORMATTERS = {
+    "python": _format_python,
+    "go": _format_go,
+    "node": _format_node,
+    "java": _format_java,
+    "rust": _format_rust,
+}
+
+
+def formatter_violations(
+    project: Project, root: Path, fix: bool
+) -> tuple[int, list[quality.Violation]]:
+    """Formato canonico del proyecto; 2 si no hay formatter declarado."""
+    formatter = FORMATTERS.get(project.kind)
+    return formatter(project, root, fix) if formatter else (0, [])
 
 
 def finish(status: int) -> int:
@@ -802,6 +923,91 @@ def _package_scripts(folder: Path) -> dict[str, str]:
     return {str(key): str(value) for key, value in scripts.items()}
 
 
+ROUTINE_MAX_LINES = 40
+ROUTINE_MAX_BRANCHES = 8
+
+
+def _python_routines(text: str) -> list[tuple[str, int, int, int]]:
+    """Nombre, linea, lineas y ramas de cada funcion Python."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    out: list[tuple[str, int, int, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        lines = (node.end_lineno or node.lineno) - node.lineno + 1
+        branches = sum(
+            1
+            for child in ast.walk(node)
+            if isinstance(
+                child,
+                (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.BoolOp),
+            )
+        )
+        out.append((node.name, node.lineno, lines, branches))
+    return out
+
+
+def _go_routines(text: str) -> list[tuple[str, int, int, int]]:
+    """Nombre, linea, lineas y ramas de cada funcion Go."""
+    code = test_quality._code_only(text, "go")
+    out: list[tuple[str, int, int, int]] = []
+    pattern = re.compile(r"(?m)^func\s+(?:\([^)]*\)\s*)?(\w+)\s*\(")
+    for match in pattern.finditer(code):
+        brace = code.find("{", match.end())
+        if brace < 0:
+            continue
+        body = test_quality._block(code, brace)
+        lines = body.count("\n")
+        branches = len(re.findall(r"\b(?:if|for|case)\b|&&|\|\|", body))
+        out.append((match.group(1), code.count("\n", 0, match.start()) + 1, lines, branches))
+    return out
+
+
+def routine_violations(project: Project, root: Path, language: str) -> list[quality.Violation]:
+    """Rutinas largas o complejas, con nombre, metrica y limite."""
+    del root
+    suffix = ".py" if language == "python" else ".go"
+    out: list[quality.Violation] = []
+    for path in project.files:
+        if not path.endswith(suffix):
+            continue
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+        display = Path(path).relative_to(project.folder).as_posix()
+        routines = _python_routines(text) if language == "python" else _go_routines(text)
+        for name, line, lines, branches in routines:
+            if lines > ROUTINE_MAX_LINES:
+                out.append(
+                    quality.Violation(
+                        display,
+                        line,
+                        1,
+                        "complejidad",
+                        "rutina-larga",
+                        f"{name}: {lines} lineas (maximo {ROUTINE_MAX_LINES}); "
+                        "divide por responsabilidad",
+                        "rutina",
+                        False,
+                    )
+                )
+            if branches > ROUTINE_MAX_BRANCHES:
+                out.append(
+                    quality.Violation(
+                        display,
+                        line,
+                        1,
+                        "complejidad",
+                        "rutina-compleja",
+                        f"{name}: {branches} ramas (maximo {ROUTINE_MAX_BRANCHES}); extrae pasos",
+                        "rutina",
+                        False,
+                    )
+                )
+    return out
+
+
 def _has_mypy_config(folder: Path) -> bool:
     """True si el proyecto declara configuracion de mypy."""
     for name in ("mypy.ini", ".mypy.ini"):
@@ -956,9 +1162,11 @@ def _zero_cargo(output: str, _code: int) -> str:
 
 
 def _zero_npm(output: str, _code: int) -> str:
-    """Npm test: sin suites o cero casos."""
+    """Npm test: sin suites, cero casos o sin reporte de un runner."""
     if re.search(r"No tests found|Tests:\s+0|0 passed", output):
         return "no ejecuto tests"
+    if not re.search(r"(?i)\b(?:tests?|passing|passed|ok|✓)\b", output):
+        return "sin reporte de tests"
     return ""
 
 

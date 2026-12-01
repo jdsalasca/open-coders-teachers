@@ -117,8 +117,26 @@ En TypeScript y React los alias de `tsconfig.json` (`paths`) se resuelven antes
 de validar capas: `@/view/render` y `../view/render` producen el mismo hallazgo.
 
 El chequeo de cobertura compara el reporte contra el inventario de producción
-del árbol evaluado: si un fuente elegible no aparece en el reporte, no se
-aprueba la cobertura.
+del árbol evaluado, por ruta canónica completa: dos archivos con el mismo nombre
+en carpetas distintas no se confunden, y un fuente elegible ausente impide
+aprobar.
+
+### Formato y rutinas
+
+Cada adaptador declara su formatter y lo ejecuta en modo comprobación:
+Ruff Format (Python), `gofmt` (Go), Prettier (Node, si está en el proyecto),
+Spotless (Java, si el `pom.xml` lo declara) y `cargo fmt` (Rust). Si el
+formatter no está declarado, el resultado es `incompleto`; `--fix` lo aplica y
+una segunda corrida no debe generar diff.
+
+El análisis estructural suma métricas por rutina, no solo por archivo: una
+función de más de 40 líneas bloquea como `rutina-larga` y más de 8 ramas como
+`rutina-compleja`, con el nombre de la rutina y la métrica en el mensaje.
+
+En Java, un serializador o cliente HTTP se detecta por tipo aunque el
+constructor use el nombre completamente calificado. Construirlo en un método
+`@Bean` es legítimo; hacerlo dentro de un bucle se reporta como
+`cliente-en-loop`. Los objetos de valor (`new Money(...)`) no se marcan.
 
 En todos los lenguajes, los puertos (`*Port`, `*UseCase`, `*Gateway`,
 `*Repository`, `*Service`, `*Controller`, `*View`, `*ViewModel`, `*Presenter`,
@@ -173,6 +191,10 @@ antes de seguir; el commit volverá a verificar todo.
 El análisis estructural (capas, contratos, exigencia y reglas Java) corre también
 en el gate del monorepo, incluido `--fast`; una herramienta ausente ya no tapa un
 hallazgo real: si hay algo que corregir, el gate bloquea igual.
+
+Con `--staged` o `--base`, el monorepo ejecuta **todos** los controles sobre el
+árbol del índice o del commit, no sobre la copia de trabajo: formatear o borrar
+un archivo local no cambia el diagnóstico del mismo SHA.
 
 ## Patrones y ADR
 

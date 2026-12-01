@@ -56,6 +56,7 @@ NULL_LAMBDA = Rule("calidad", "null-lambda")
 NULL_COMPARISON = Rule("calidad", "comparacion-null")
 OBJECTMAPPER_MANUAL = Rule("calidad", "serializador-manual")
 DOONNEXT_SIDE_EFFECT = Rule("calidad", "doonnext-side-effect")
+CLIENT_IN_LOOP = Rule("calidad", "cliente-en-loop")
 MOCK_WITHOUT_EXTENSION = Rule("tests", "mockito-sin-extendwith")
 SQL_CONCATENATION = Rule("seguridad", "sql-concatenacion")
 THROW_IN_FINALLY = Rule("calidad", "throw-en-finally")
@@ -384,7 +385,13 @@ SLEEP_RE = re.compile(r"Thread\s*\.\s*sleep\s*\(")
 STRING_FORMAT_RE = re.compile(r"\bString\s*\.\s*format\s*\(")
 OPTIONAL_PRESENT_RE = re.compile(r"Optional\s*\.\s*ofNullable\s*\([^)]*\)\s*\.\s*isPresent\s*\(")
 NULL_LAMBDA_RE = re.compile(r"->\s*\w+\s*[!=]=\s*null\b")
-OBJECTMAPPER_RE = re.compile(r"new\s+(?:ObjectMapper|Gson)\s*\(")
+SERIALIZER_CTOR = re.compile(r"new\s+(?:[\w.]+\.)?(?:ObjectMapper|Gson|JsonMapper)\s*\(")
+CLIENT_CTOR = re.compile(
+    r"new\s+(?:[\w.]+\.)?"
+    r"(?:HttpClient|OkHttpClient|RestTemplate|WebClient|CloseableHttpClient|HttpURLConnection)\s*\("
+)
+BEAN_METHOD = re.compile(r"@Bean\b")
+LOOP_OPEN = re.compile(r"\b(?:for|while)\s*\(")
 SQL_CONCAT_RE = re.compile(r'"[^"\n]*\b(?:select|insert|update|delete)\b[^"\n]*"\s*\+', re.I)
 THROW_FINALLY_RE = re.compile(r"finally\s*\{[^}]*\bthrow\b", re.S)
 SECRET_RE = re.compile(
@@ -438,11 +445,6 @@ STYLE_RULES: HitRules = (
         OPTIONAL_PRESENT_RE,
         OPTIONAL_PRESENT,
         "Optional.ofNullable(x).isPresent() es Objects.nonNull(x)",
-    ),
-    (
-        OBJECTMAPPER_RE,
-        OBJECTMAPPER_MANUAL,
-        "no instancies un serializador propio; usa el cliente del framework",
     ),
     (
         DOONNEXT_RE,
@@ -566,6 +568,71 @@ NULL_COMPARISON_MESSAGE = (
 NULL_LAMBDA_MESSAGE = "en un predicado usa Objects::isNull o Objects::nonNull"
 
 
+def _java_block(code: str, open_at: int) -> str:
+    """Contenido entre llaves desde la apertura."""
+    depth = 0
+    for index in range(open_at, len(code)):
+        if code[index] == "{":
+            depth += 1
+        elif code[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_at + 1 : index]
+    return code[open_at + 1 :]
+
+
+def _blocks(code: str, opener: re.Pattern[str]) -> list[tuple[int, int]]:
+    """Rangos de los bloques que abren las coincidencias del patron."""
+    out: list[tuple[int, int]] = []
+    for match in opener.finditer(code):
+        brace = code.find("{", match.end())
+        if brace < 0:
+            continue
+        out.append((brace, brace + len(_java_block(code, brace)) + 2))
+    return out
+
+
+def _inside(position: int, ranges: list[tuple[int, int]]) -> bool:
+    """True si la posicion cae dentro de alguno de los rangos."""
+    return any(start < position < end for start, end in ranges)
+
+
+def _construction_violations(file: JavaFile) -> list[quality.Violation]:
+    """Serializadores y clientes: construccion en el borde, no por iteracion.
+
+    Se resuelve por tipo conocido y contexto: el nombre corto o calificado da
+    lo mismo, un ``@Bean`` es el punto de ensamblaje legitimo y un cliente
+    creado dentro de un bucle se reporta.
+    """
+    code = _java_code(file.text)
+    beans = _blocks(code, BEAN_METHOD)
+    loops = _blocks(code, LOOP_OPEN)
+    out: list[quality.Violation] = []
+    for match in SERIALIZER_CTOR.finditer(code):
+        if _inside(match.start(), beans):
+            continue
+        out.append(
+            _path_violation(
+                file.relative,
+                _line(code, match.start()),
+                OBJECTMAPPER_MANUAL,
+                "no instancies un serializador propio; usa el cliente del framework",
+            )
+        )
+    for match in CLIENT_CTOR.finditer(code):
+        if _inside(match.start(), beans) or not _inside(match.start(), loops):
+            continue
+        out.append(
+            _path_violation(
+                file.relative,
+                _line(code, match.start()),
+                CLIENT_IN_LOOP,
+                "cliente HTTP construido dentro de un bucle; reutiliza una instancia",
+            )
+        )
+    return out
+
+
 def _null_violations(file: JavaFile) -> list[quality.Violation]:
     """Comparaciones directas con null, una por cada ocurrencia.
 
@@ -591,6 +658,7 @@ def _null_violations(file: JavaFile) -> list[quality.Violation]:
 def strict_violations(file: JavaFile) -> list[quality.Violation]:
     """Reglas de exigencia que no cubre ninguna herramienta externa."""
     out: list[quality.Violation] = _annotation_violations(file)
+    out.extend(_construction_violations(file))
     out.extend(_null_violations(file))
     out.extend(_first_hits(file, FIRST_HIT_RULES))
     out.extend(_secret_violations(file))

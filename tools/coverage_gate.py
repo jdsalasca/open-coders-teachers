@@ -141,15 +141,25 @@ def inventory(language: str) -> set[str]:
     }
 
 
+def canonical(language: str, name: str) -> str:
+    """Ruta canonica dentro del proyecto, sin raiz absoluta ni carpeta del lenguaje."""
+    raw = name.replace("\\", "/")
+    folder = SOURCES[language][0]
+    marker = f"/{folder}/"
+    if marker in raw:
+        raw = raw.split(marker, 1)[1]
+    root_name = folder.split("/", 1)[0] + "/"
+    if raw.startswith(root_name):
+        raw = raw[len(root_name) :]
+    if language == "java" and "src/main/java/" in raw:
+        raw = raw.split("src/main/java/", 1)[1]
+    return raw
+
+
 def missing_files(language: str, rates: dict[str, float]) -> list[str]:
     """Archivos de produccion del inventario que el reporte no menciona."""
-    keys = [name.replace("\\", "/") for name in rates]
-    missing: list[str] = []
-    for item in sorted(inventory(language)):
-        tail = item.split("/", 1)[1] if "/" in item else item
-        if not any(key.endswith(tail) or key.endswith(Path(item).name) for key in keys):
-            missing.append(item)
-    return missing
+    keys = {canonical(language, name) for name in rates}
+    return [item for item in sorted(inventory(language)) if canonical(language, item) not in keys]
 
 
 def main() -> int:

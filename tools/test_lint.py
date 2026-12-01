@@ -2663,6 +2663,153 @@ def test_coverage_inventario_detecta_ausente() -> None:
     check(missing == ["python-teacher/src/b.py"], str(missing))
 
 
+def test_at_root_aisla_los_comandos() -> None:
+    """El contexto de ejecucion mueve ROOT al arbol materializado y lo restaura."""
+    original = common.ROOT
+    with tempfile.TemporaryDirectory() as tmp, lint.at_root(Path(tmp)):
+        target = Path(tmp)
+        check(target == common.ROOT, str(common.ROOT))
+    check(original == common.ROOT, str(common.ROOT))
+
+
+def test_formato_python_portable() -> None:
+    """Ruff Format bloquea el archivo mal formateado y --fix lo corrige."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text(
+            '"""App."""\n\n\ndef value() -> int:\n    """Uno."""\n    return 1\n',
+            encoding="utf-8",
+        )
+        (repo / "bad.py").write_text('"""B."""\n\nVALUE=1\n', encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\nfrom app import value\n\n\ndef test_v() -> None:\n'
+            '    """V."""\n    assert value() == 1\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+
+        antes = _cli("--project", str(repo), "--validate", "--ignore", "S101", "--json")
+        _cli("--project", str(repo), "--validate", "--ignore", "S101", "--fix", "--json")
+        despues = _cli("--project", str(repo), "--validate", "--ignore", "S101", "--json")
+
+    reglas_antes = {violation["rule"] for violation in json.loads(antes.stdout)["violations"]}
+    reglas_despues = {violation["rule"] for violation in json.loads(despues.stdout)["violations"]}
+    check("formato" in reglas_antes, str(reglas_antes))
+    check("formato" not in reglas_despues, str(reglas_despues))
+
+
+def test_rutinas_python() -> None:
+    """Rutina larga y rutina compleja bloquean; la corta y cohesiva pasa."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        body = "\n".join(f"    x{i} = {i}" for i in range(50))
+        (root / "long.py").write_text(f"def larga():\n{body}\n", encoding="utf-8")
+        branches = "\n".join(f"    if x == {i}:\n        y = {i}" for i in range(12))
+        (root / "complex.py").write_text(f"def compleja(x):\n{branches}\n", encoding="utf-8")
+        (root / "ok.py").write_text("def corta():\n    return 1\n", encoding="utf-8")
+        project = lint.Project(
+            "python",
+            root,
+            [str(root / "long.py"), str(root / "complex.py"), str(root / "ok.py")],
+        )
+        found = portable_quality.routine_violations(project, root, "python")
+
+    reglas = {violation.rule for violation in found}
+    check("rutina-larga" in reglas, str(reglas))
+    check("rutina-compleja" in reglas, str(reglas))
+    check(
+        not any(violation.path == "ok.py" for violation in found),
+        str([(violation.path, violation.rule) for violation in found]),
+    )
+
+
+def test_java_construccion_por_contexto() -> None:
+    """Serializador y cliente: tipo resuelto, @Bean permitido, bucle prohibido."""
+    java = """package app;
+
+class A {
+  // new ObjectMapper()
+  @Bean
+  ObjectMapper mapper() {
+    return new ObjectMapper();
+  }
+
+  void corto() {
+    new ObjectMapper();
+  }
+
+  void calificado() {
+    new com.fasterxml.jackson.databind.ObjectMapper();
+  }
+
+  void loop(List<String> xs) {
+    for (String x : xs) {
+      new OkHttpClient();
+    }
+  }
+
+  Money money() {
+    return new Money(1);
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "src/main/java/app/A.java"
+        path.parent.mkdir(parents=True)
+        path.write_text(java, encoding="utf-8")
+        found = [
+            violation
+            for file in java_quality.scan(root)
+            for violation in java_quality.strict_violations(file)
+        ]
+
+    serializadores = [v for v in found if v.rule == "serializador-manual"]
+    clientes = [v for v in found if v.rule == "cliente-en-loop"]
+    check(len(serializadores) == 2, str([(v.line, v.rule) for v in serializadores]))
+    check(len(clientes) == 1, str([(v.line, v.rule) for v in clientes]))
+    check(not any(v.line == 14 for v in serializadores), "marco el @Bean")
+
+
+def test_zero_npm_sin_reporte() -> None:
+    """Un script que no es un runner de tests no cuenta como evidencia."""
+    check(
+        bool(portable_quality._zero_tests("npm test", "v22.1.0", 0)),
+        "node --version paso como test",
+    )
+    check(
+        not portable_quality._zero_tests("npm test", "Tests: 3 passed, 3 total", 0),
+        "un runner real no deberia bloquear",
+    )
+
+
+def test_coverage_canonico_por_ruta() -> None:
+    """Dos archivos con el mismo nombre en carpetas distintas no se confunden."""
+    original = coverage_gate.ROOT
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for carpeta in ("a", "b"):
+                (root / "typescript-teacher" / "src" / carpeta).mkdir(parents=True)
+                (root / "typescript-teacher" / "src" / carpeta / "order.ts").write_text(
+                    "export const x = 1;\n", encoding="utf-8"
+                )
+            coverage_gate.ROOT = root
+            missing = coverage_gate.missing_files("typescript", {"src/a/order.ts": 100.0})
+    finally:
+        coverage_gate.ROOT = original
+
+    check(missing == ["typescript-teacher/src/b/order.ts"], str(missing))
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):

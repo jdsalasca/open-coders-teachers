@@ -21,16 +21,25 @@ Sale 0 si todo pasa, 1 si hay problemas, 2 si falta una herramienta.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
-from lintlib import abstractions, architecture, java_quality, portable_quality, test_quality
+from lintlib import (
+    abstractions,
+    architecture,
+    common,
+    java_quality,
+    portable_quality,
+    test_quality,
+)
 from lintlib.audit import (  # noqa: F401 - reexportado para tests y CLI
     AUDIT,
     MUTATION,
@@ -440,6 +449,20 @@ def engine_violations(lang: Lang, root: Path | None = None) -> list[Violation]:
     return [replace(violation, path=f"{lang.folder}/{violation.path}") for violation in found]
 
 
+@contextlib.contextmanager
+def at_root(root: Path) -> Iterator[None]:
+    """Ejecuta el gate con ROOT apuntando al arbol materializado."""
+    original_lint = globals()["ROOT"]
+    original_common = common.ROOT
+    globals()["ROOT"] = root
+    common.ROOT = root
+    try:
+        yield
+    finally:
+        globals()["ROOT"] = original_lint
+        common.ROOT = original_common
+
+
 def diff_paths(staged: bool, base: str | None) -> list[str] | None:
     """Rutas del indice o del commit, sin filtrar por la copia local."""
     if staged:
@@ -832,21 +855,9 @@ def finish_repo_validate(
 
 
 def engine_report(
-    args: argparse.Namespace,
-    by_lang: dict[str, list[str]],
-    overlay: tuple[Path, set[str]] | None,
+    args: argparse.Namespace, engine: list[Violation], files: int
 ) -> tuple[int, dict[str, object] | None, list[Violation]]:
-    """Corre el motor estructural en el arbol correcto y arma su registro."""
-    if overlay is None:
-        engine = worktree_engine(by_lang)
-        files = sum(len(paths) for paths in by_lang.values())
-    else:
-        overlay_root, overlay_paths = overlay
-        try:
-            engine = overlay_engine(overlay_root, overlay_paths)
-        finally:
-            shutil.rmtree(overlay_root, ignore_errors=True)
-        files = len(overlay_paths)
+    """Arma el registro del motor estructural ya ejecutado."""
     if not engine:
         return 0, None, []
     lines = [f"  {item.path}:{item.line}: {item.message} [{item.rule}]" for item in engine]
@@ -874,8 +885,20 @@ def lint_all(
 
     overlay = overlay_scope(args)
     overlay_paths = overlay[1] if overlay else set()
-    status, records, violations = run_languages(args, by_lang, banned, validate)
-    engine_status, engine_record, engine_found = engine_report(args, by_lang, overlay)
+    if overlay is not None:
+        overlay_root = overlay[0]
+        try:
+            with at_root(overlay_root):
+                status, records, violations = run_languages(args, by_lang, banned, validate)
+                engine_found = overlay_engine(overlay_root, overlay_paths)
+        finally:
+            shutil.rmtree(overlay_root, ignore_errors=True)
+    else:
+        status, records, violations = run_languages(args, by_lang, banned, validate)
+        engine_found = worktree_engine(by_lang)
+    engine_status, engine_record, engine_found = engine_report(
+        args, engine_found, len(overlay_paths) or sum(len(paths) for paths in by_lang.values())
+    )
     status = max(status, engine_status)
     if engine_record is not None:
         records.append(engine_record)
@@ -1243,6 +1266,18 @@ def base_ref(args: argparse.Namespace) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def overlay_languages(
+    raw: list[str], by_lang: dict[str, list[str]], banned: list[str]
+) -> list[str]:
+    """Suma los lenguajes de rutas que solo existen en el arbol evaluado."""
+    if not raw:
+        return banned
+    overlay_langs, overlay_banned = classify(raw)
+    for name, paths in overlay_langs.items():
+        by_lang[name] = sorted(set(by_lang.get(name, [])) | set(paths))
+    return sorted(set(banned) | set(overlay_banned))
+
+
 def repo_mode(args: argparse.Namespace) -> int:
     """Modo repo: las seis carpetas de este proyecto."""
     base = base_ref(args)
@@ -1263,6 +1298,9 @@ def repo_mode(args: argparse.Namespace) -> int:
     if guard is not None:
         return guard
     by_lang, banned = classify(files)
+    # El overlay tiene el indice o el commit: los archivos borrados en la copia
+    # local tambien se ejecutan alli.
+    banned = overlay_languages(raw, by_lang, banned)
     expand_deleted(deleted, by_lang)
     files = expand_config(files, deleted, by_lang, args.fix or args.unsafe or args.validate)
     mode = special_mode(args, by_lang)
