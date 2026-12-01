@@ -520,7 +520,16 @@ def test_changed_usa_merge_base() -> None:
     try:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            identidad = ["-c", "user.email=test@example.com", "-c", "user.name=test"]
+            hooks = repo / ".empty-hooks"
+            hooks.mkdir()
+            identidad = [
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "-c",
+                f"core.hooksPath={hooks}",
+            ]
             check(run(["git", "init", "-q"], cwd=repo).returncode == 0, "git init fallo")
             (repo / "viejo.py").write_text("x = 1\n", encoding="utf-8")
             check(run(["git", "add", "."], cwd=repo).returncode == 0, "git add fallo")
