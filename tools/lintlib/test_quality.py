@@ -140,6 +140,10 @@ def _block(text: str, open_at: int) -> str:
     return text[open_at + 1 :]
 
 
+TS_TEST = re.compile(r"\b(?:it|test)\s*\(")
+RUST_TEST = re.compile(r"(?m)#\s*\[\s*(?:[\w:]+::)?test\s*\]")
+RUST_ASSERT = re.compile(r"\b(?:prop_)?assert(?:_eq|_ne)?!|should_panic")
+RUST_FN = re.compile(r"(?m)^\s*fn\s+([a-z_]\w*)\s*\(")
 GO_TEST = re.compile(r"(?m)^func\s+(Test\w+)\s*\(")
 GO_FUNC = re.compile(r"(?m)^func\s+([A-Za-z_]\w*)\s*\(")
 GO_ASSERTIONS = re.compile(r"t\.(?:Error|Fatal|Fail|Errorf|Fatalf)|(?:assert|require)\.")
@@ -178,6 +182,50 @@ def _go_tests_without_assert(text: str, helpers: set[str]) -> list[int]:
     return out
 
 
+def _ts_tests_without_assert(text: str) -> list[int]:
+    """Lineas de casos TS/React sin expectativa en su propio cuerpo."""
+    code = _code_only(text, "typescript")
+    out: list[int] = []
+    for match in TS_TEST.finditer(code):
+        arrow = code.find("=>", match.end())
+        brace = code.find("{", arrow) if arrow >= 0 else -1
+        if brace < 0:
+            continue
+        body = _block(code, brace)
+        if ASSERTIONS["typescript"].search(body):
+            continue
+        called = {item.group(1) for item in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", body)}
+        if any(name.startswith(("assert", "expect", "verify")) for name in called):
+            continue
+        out.append(_line(code, match.start()))
+    return out
+
+
+def _rust_tests_without_assert(text: str) -> list[int]:
+    """Lineas de tests Rust sin asercion propia ni helper invocado."""
+    code = _code_only(text, "rust")
+    helpers: set[str] = set()
+    for match in RUST_FN.finditer(code):
+        brace = code.find("{", match.end())
+        if brace >= 0 and RUST_ASSERT.search(_block(code, brace)):
+            helpers.add(match.group(1))
+    out: list[int] = []
+    for match in RUST_TEST.finditer(code):
+        brace = code.find("{", match.end())
+        if brace < 0:
+            continue
+        if "should_panic" in code[match.end() : brace]:
+            continue
+        body = _block(code, brace)
+        if RUST_ASSERT.search(body):
+            continue
+        called = {item.group(1) for item in re.finditer(r"\b([a-z_]\w*)\s*\(", body)}
+        if called & helpers:
+            continue
+        out.append(_line(code, match.start()))
+    return out
+
+
 def _node_names(node: ast.AST) -> str:
     """Nombre completo de una llamada: ``self.assertEqual`` o ``assert_that``."""
     if isinstance(node, ast.Name):
@@ -209,9 +257,20 @@ def _assert_helpers(tree: ast.Module) -> set[str]:
     return helpers
 
 
+def _walk_test_body(node: ast.AST) -> list[ast.AST]:
+    """Nodos del cuerpo del test, sin entrar en funciones o clases anidadas."""
+    out: list[ast.AST] = []
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        out.append(child)
+        out.extend(_walk_test_body(child))
+    return out
+
+
 def _node_has_assert(node: ast.FunctionDef | ast.AsyncFunctionDef, helpers: set[str]) -> bool:
     """True si el cuerpo del test verifica algo por si mismo."""
-    for child in ast.walk(node):
+    for child in _walk_test_body(node):
         if isinstance(child, ast.Assert):
             return True
         if isinstance(child, ast.Call):
@@ -305,6 +364,10 @@ def _file_violations(
         missing = _python_tests_without_assert(text)
     elif language == "go":
         missing = _go_tests_without_assert(text, helpers or set())
+    elif language == "typescript":
+        missing = _ts_tests_without_assert(text)
+    elif language == "rust":
+        missing = _rust_tests_without_assert(text)
     elif tests and not ASSERTIONS[language].search(code):
         missing = [1]
     out.extend(

@@ -7,6 +7,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+SOURCES = {
+    "typescript": ("typescript-teacher/src", (".ts", ".tsx")),
+    "react": ("React-teacher/src", (".ts", ".tsx")),
+    "python": ("python-teacher", (".py",)),
+    "java": ("Java-teacher/src/main/java", (".java",)),
+    "rust": ("Rust-teacher/src", (".rs",)),
+    "go": ("go-teacher", (".go",)),
+}
 THRESHOLDS = {
     "typescript": 80,
     "react": 80,
@@ -119,6 +128,30 @@ def excluded(language: str, name: str) -> bool:
     return base in {"main.ts", "main.tsx"} or ".test." in base or ".spec." in base
 
 
+def inventory(language: str) -> set[str]:
+    """Archivos de produccion que el reporte deberia cubrir."""
+    folder, exts = SOURCES[language]
+    base = ROOT / folder
+    if not base.is_dir():
+        return set()
+    return {
+        path.relative_to(ROOT).as_posix()
+        for path in base.rglob("*")
+        if path.suffix in exts and not excluded(language, path.relative_to(ROOT).as_posix())
+    }
+
+
+def missing_files(language: str, rates: dict[str, float]) -> list[str]:
+    """Archivos de produccion del inventario que el reporte no menciona."""
+    keys = [name.replace("\\", "/") for name in rates]
+    missing: list[str] = []
+    for item in sorted(inventory(language)):
+        tail = item.split("/", 1)[1] if "/" in item else item
+        if not any(key.endswith(tail) or key.endswith(Path(item).name) for key in keys):
+            missing.append(item)
+    return missing
+
+
 def main() -> int:
     """Revisa cada reporte y devuelve 1 si algun archivo baja del minimo."""
     status = 0
@@ -141,6 +174,14 @@ def main() -> int:
             print(f"  [X] {language}: reporte sin archivos; no se puede aprobar la cobertura")
             status = max(status, 1)
             continue
+        missing = missing_files(language, rates)
+        if missing:
+            sample = ", ".join(missing[:3])
+            print(
+                f"  [X] {language}: {len(missing)} archivo(s) de produccion fuera "
+                f"del reporte: {sample}"
+            )
+            status = 1
         print(f"  ok: {language} ({checked} archivo(s), minimo {THRESHOLDS[language]}%)")
     return status
 

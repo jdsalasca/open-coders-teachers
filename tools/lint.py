@@ -23,13 +23,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
 from dataclasses import replace
 from pathlib import Path
 
-from lintlib import abstractions, architecture, java_quality, test_quality
+from lintlib import abstractions, architecture, java_quality, portable_quality, test_quality
 from lintlib.audit import (  # noqa: F401 - reexportado para tests y CLI
     AUDIT,
     MUTATION,
@@ -422,12 +423,13 @@ def abstraction_violations(lang: Lang) -> list[Violation]:
     return abstractions.analyze(ROOT / lang.folder, lang.name, lang.folder)
 
 
-def engine_violations(lang: Lang) -> list[Violation]:
+def engine_violations(lang: Lang, root: Path | None = None) -> list[Violation]:
     """Analisis estructural propio: capas, tests y reglas del gate por lenguaje.
 
     Corre en todos los modos, incluido ``--fast``: mira archivos, no herramientas.
+    Con ``root`` apunta al arbol materializado del indice o del commit.
     """
-    folder = ROOT / lang.folder
+    folder = (root or ROOT) / lang.folder
     language = "typescript" if lang.name == "react" else lang.name
     found: list[Violation] = []
     if lang.name == "java":
@@ -438,9 +440,55 @@ def engine_violations(lang: Lang) -> list[Violation]:
     return [replace(violation, path=f"{lang.folder}/{violation.path}") for violation in found]
 
 
+def diff_paths(staged: bool, base: str | None) -> list[str] | None:
+    """Rutas del indice o del commit, sin filtrar por la copia local."""
+    if staged:
+        return git_files("diff", "--cached", "--name-only", "--diff-filter=ACMRD")
+    if base:
+        return git_files("diff", "--name-only", "--diff-filter=ACMRD", f"{base}...HEAD")
+    return None
+
+
+def overlay_scope(args: argparse.Namespace) -> tuple[Path, set[str]] | None:
+    """Arbol materializado y rutas del cambio, para no leer la copia local."""
+    if args.files:
+        return None
+    base = base_ref(args)
+    paths = diff_paths(args.staged, base)
+    if not paths:
+        return None
+    overlay = (
+        portable_quality.materialize_index(ROOT)
+        if args.staged
+        else portable_quality.materialize_head(ROOT)
+    )
+    return (overlay, set(paths)) if overlay else None
+
+
+def worktree_engine(by_lang: dict[str, list[str]]) -> list[Violation]:
+    """Reglas estructurales sobre la copia de trabajo (sin overlay)."""
+    out: list[Violation] = []
+    for lang in LANGS:
+        if lang.name in by_lang:
+            out.extend(engine_violations(lang))
+    return out
+
+
+def overlay_engine(overlay: Path, paths: set[str]) -> list[Violation]:
+    """Reglas estructurales sobre el arbol del indice o del commit."""
+    langs = languages_of(sorted(paths))
+    out: list[Violation] = []
+    for lang in LANGS:
+        if lang.name in langs:
+            out.extend(engine_violations(lang, overlay))
+    return [
+        violation for violation in out if violation.path in paths or violation.rule == "sin-tests"
+    ]
+
+
 def architecture_lines(lang: Lang) -> tuple[int, list[str]]:
-    """Estado y lineas de las reglas de arquitectura del lenguaje."""
-    found = [*abstraction_violations(lang), *engine_violations(lang)]
+    """Estado y lineas de las reglas de abstraccion del lenguaje."""
+    found = abstraction_violations(lang)
     lines = [f"  {item.path}:{item.line}: {item.message} [{item.rule}]" for item in found]
     return (1 if found else 0), lines
 
@@ -493,7 +541,7 @@ def report_validate(
     slop_status, slop_lines = slop_check(files)
     status = max(status, slop_status)
     violations = gate_violations(size_lines, slop_lines)
-    arch = [*abstraction_violations(lang), *engine_violations(lang)]
+    arch = abstraction_violations(lang)
     violations.extend(arch)
     if arch:
         status = 1
@@ -756,6 +804,63 @@ def merge_status(
     return 1 if not validate and merged == 2 and findings else merged
 
 
+def report_banned(validate: bool, banned: list[str]) -> None:
+    """Muestra las extensiones prohibidas cuando no es modo reporte."""
+    if banned and not validate:
+        print("\n== estructura ==")
+        print("\n".join(banned))
+
+
+def report_fixes(args: argparse.Namespace, before: int) -> None:
+    """Avisa cuantos archivos cambiaron los arreglos automaticos."""
+    if (args.fix or args.unsafe) and not args.json:
+        print(f"\nArreglos automaticos: {dirty_count() - before} archivo(s) modificado(s).")
+
+
+def finish_repo_validate(
+    args: argparse.Namespace, status: int, violations: list[Violation], scope: set[str] | None
+) -> int:
+    """Cierra --validate del monorepo, limitado al alcance del cambio."""
+    violations = dedupe(violations)
+    if scope is not None:
+        violations = [
+            violation
+            for violation in violations
+            if violation.path in scope or violation.rule == "sin-tests"
+        ]
+    return finish_validate(args, status, violations)
+
+
+def engine_report(
+    args: argparse.Namespace,
+    by_lang: dict[str, list[str]],
+    overlay: tuple[Path, set[str]] | None,
+) -> tuple[int, dict[str, object] | None, list[Violation]]:
+    """Corre el motor estructural en el arbol correcto y arma su registro."""
+    if overlay is None:
+        engine = worktree_engine(by_lang)
+        files = sum(len(paths) for paths in by_lang.values())
+    else:
+        overlay_root, overlay_paths = overlay
+        try:
+            engine = overlay_engine(overlay_root, overlay_paths)
+        finally:
+            shutil.rmtree(overlay_root, ignore_errors=True)
+        files = len(overlay_paths)
+    if not engine:
+        return 0, None, []
+    lines = [f"  {item.path}:{item.line}: {item.message} [{item.rule}]" for item in engine]
+    if not args.json and not args.validate:
+        print("\n".join(lines))
+    record: dict[str, object] = {
+        "name": "estructural",
+        "files": files,
+        "status": 1,
+        "output": lines,
+    }
+    return 1, record, engine
+
+
 def lint_all(
     args: argparse.Namespace,
     by_lang: dict[str, list[str]],
@@ -765,11 +870,17 @@ def lint_all(
     """Corre los linters de cada lenguaje y resume el resultado."""
     before = dirty_count() if (args.fix or args.unsafe) else 0
     validate = args.validate
-    if banned and not validate:
-        print("\n== estructura ==")
-        print("\n".join(banned))
+    report_banned(validate, banned)
 
+    overlay = overlay_scope(args)
+    overlay_paths = overlay[1] if overlay else set()
     status, records, violations = run_languages(args, by_lang, banned, validate)
+    engine_status, engine_record, engine_found = engine_report(args, by_lang, overlay)
+    status = max(status, engine_status)
+    if engine_record is not None:
+        records.append(engine_record)
+        if validate:
+            violations.extend(engine_found)
     repo_status, repo_lines = repo_checks(files, args.fix or args.unsafe)
     status = merge_status(status, repo_status, records, validate)
     if validate:
@@ -784,14 +895,10 @@ def lint_all(
     )
     if not args.json and not validate:
         print("\n" + "\n".join(repo_lines))
-    if (args.fix or args.unsafe) and not args.json:
-        print(f"\nArreglos automaticos: {dirty_count() - before} archivo(s) modificado(s).")
+    report_fixes(args, before)
     if validate:
-        violations = dedupe(violations)
-        scope = set(files) if base_ref(args) else None
-        if scope is not None:
-            violations = [violation for violation in violations if violation.path in scope]
-        return finish_validate(args, status, violations)
+        scope = overlay_paths or (set(files) if base_ref(args) else None)
+        return finish_repo_validate(args, status, violations, scope)
     if args.json:
         return emit_json(status, banned, records)
     return finish(status)
@@ -823,7 +930,7 @@ def external_mode(args: argparse.Namespace) -> int | None:
     if target is None:
         return None
     base = base_ref(args)
-    if args.validate or base:
+    if args.validate or base or args.verify:
         if target.is_dir():
             return portable_validate(
                 target,
@@ -1142,6 +1249,7 @@ def repo_mode(args: argparse.Namespace) -> int:
     files = expand(args.files) if args.files else candidates(args.staged)
     if base and not args.files:
         files = changed_files(base)
+    raw = diff_paths(args.staged, base if not args.files else None) or []
     deleted = staged_deleted() if args.staged else []
     if files is None or deleted is None:
         print("[X] git no respondio: no pude listar los archivos a revisar.")
@@ -1161,7 +1269,7 @@ def repo_mode(args: argparse.Namespace) -> int:
     if mode is not None:
         return mode
     has_docs = any(f.endswith(".md") for f in files)
-    if not by_lang and not banned and not has_docs and not deleted:
+    if not by_lang and not banned and not has_docs and not deleted and not raw:
         return empty_result(args)
     return lint_all(args, by_lang, banned, files)
 
@@ -1211,7 +1319,7 @@ def validate(args: argparse.Namespace) -> str | None:
                 args.audit
                 or args.security
                 or args.mutation
-                or (args.project and not (args.validate or base))
+                or (args.project and not (args.validate or base or args.verify))
                 or args.skip is not None
             ),
             "--json solo aplica al modo normal (sin --audit, --security, --project ni --skip)",
@@ -1232,7 +1340,7 @@ def run_mode(args: argparse.Namespace) -> int:
     """Ejecuta el modo normal, externo o de proyecto."""
     base = base_ref(args)
     if args.project:
-        if args.validate or base:
+        if args.validate or base or args.verify:
             return portable_validate(
                 Path(args.project),
                 ValidateOptions(

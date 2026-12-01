@@ -593,7 +593,9 @@ def scoped_projects(projects: list[Project], root: Path, changed: set[str]) -> l
     return out
 
 
-INDEX_HEAVY = ("node_modules", "target", "build", "dist", ".venv", "vendor", ".gradle")
+# Solo dependencias y caches: un artefacto generado (target/build/dist) no se
+# enlaza, para que la evaluacion no lea una compilacion local distinta al commit.
+INDEX_HEAVY = ("node_modules", ".venv", "venv", "vendor", ".gradle")
 
 
 def _heavy_dirs(root: Path) -> list[Path]:
@@ -766,6 +768,17 @@ def _unverified(checks: list[quality.Check]) -> list[str]:
 
 VERIFY_TIMEOUT = 900
 
+# Un test rojo no se ignora: es evidencia de que el cambio no cumple.
+PROTECTED_RULES = {"comando-falla", "sin-tests-ejecutados"}
+
+REQUIRED_TESTS = {
+    "python": ("pytest",),
+    "node": ("npm test",),
+    "go": ("go test",),
+    "rust": ("cargo test",),
+    "java": ("mvn test", "gradlew test"),
+}
+
 NativeCheck = tuple[int, list[quality.Violation], list[quality.Check], list[str]]
 
 
@@ -867,26 +880,6 @@ def _native_commands(project: Project) -> list[NativeCommand]:
     return builder(project.folder) if builder else []
 
 
-def _zero_tests(label: str, output: str, code: int) -> str:
-    """Motivo si el runner no ejecuto ningun caso; vacio si ejecuto."""
-    if label == "pytest":
-        if code == 5 or "no tests ran" in output:
-            return "no recolecto tests"
-        passed = re.search(r"(\d+) passed", output)
-        skipped = re.search(r"(\d+) skipped", output)
-        if skipped and (passed is None or int(passed.group(1)) == 0):
-            return "todos los tests se omitieron"
-        return ""
-    if label == "go test":
-        runs = len(re.findall(r"(?m)^=== RUN\s", output))
-        if runs == 0:
-            return "no ejecuto tests"
-        skips = len(re.findall(r"(?m)^--- SKIP", output))
-        if skips == runs:
-            return "todos los tests se omitieron"
-    return ""
-
-
 def _run_native(command: NativeCommand, folder: Path) -> tuple[int | None, str]:
     """Ejecuta un comando declarado por el proyecto, sin shell."""
     if "/" in command.argv[0] or "\\" in command.argv[0]:
@@ -923,6 +916,76 @@ def _last_line(output: str) -> str:
     return "fallo sin salida"
 
 
+def _missing_tests(project: Project, commands: list[NativeCommand]) -> str | None:
+    """Motivo si el proyecto no declara un comando de tests obligatorio."""
+    required = REQUIRED_TESTS.get(project.kind)
+    if not required:
+        return None
+    labels = {command.label for command in commands}
+    if any(label in labels for label in required):
+        return None
+    return f"sin comando de tests ({' o '.join(required)})"
+
+
+def _zero_pytest(output: str, code: int) -> str:
+    """pytest: sin recoleccion o todo omitido."""
+    if code == 5 or "no tests ran" in output:
+        return "no recolecto tests"
+    passed = re.search(r"(\d+) passed", output)
+    skipped = re.search(r"(\d+) skipped", output)
+    if skipped and (passed is None or int(passed.group(1)) == 0):
+        return "todos los tests se omitieron"
+    return ""
+
+
+def _zero_go(output: str, _code: int) -> str:
+    """Go test: sin === RUN o todos SKIP."""
+    runs = len(re.findall(r"(?m)^=== RUN\s", output))
+    if runs == 0:
+        return "no ejecuto tests"
+    skips = len(re.findall(r"(?m)^--- SKIP", output))
+    return "todos los tests se omitieron" if skips == runs else ""
+
+
+def _zero_cargo(output: str, _code: int) -> str:
+    """Cargo test: cero ejecutados."""
+    result = re.search(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", output)
+    if result and int(result.group(1)) == 0 and int(result.group(2)) == 0:
+        return "no ejecuto tests"
+    return ""
+
+
+def _zero_npm(output: str, _code: int) -> str:
+    """Npm test: sin suites o cero casos."""
+    if re.search(r"No tests found|Tests:\s+0|0 passed", output):
+        return "no ejecuto tests"
+    return ""
+
+
+def _zero_maven(output: str, _code: int) -> str:
+    """Maven o Gradle: sin tests ejecutados."""
+    if re.search(r"Tests run: 0|No tests to run", output):
+        return "no ejecuto tests"
+    return ""
+
+
+ZERO_TESTS = {
+    "pytest": _zero_pytest,
+    "go test": _zero_go,
+    "cargo test": _zero_cargo,
+    "npm test": _zero_npm,
+    "npm run test": _zero_npm,
+    "mvn test": _zero_maven,
+    "gradlew test": _zero_maven,
+}
+
+
+def _zero_tests(label: str, output: str, code: int) -> str:
+    """Motivo si el runner no ejecuto ningun caso; vacio si ejecuto."""
+    checker = ZERO_TESTS.get(label)
+    return checker(output, code) if checker else ""
+
+
 def _verify_project(project: Project, root: Path) -> NativeCheck:
     """Ejecuta los comandos nativos del proyecto y reporta cada uno."""
     folder = project.folder.relative_to(root).as_posix() or "."
@@ -931,6 +994,7 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
     if not commands:
         check = quality.Check(name, "incompleto", "sin comando declarado")
         return 2, [], [check], [f"{name}: sin comando de tests o build"]
+    missing = _missing_tests(project, commands)
     prefix = project_prefix(project, root)
     status = 0
     violations: list[quality.Violation] = []
@@ -979,6 +1043,10 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
             )
         )
         status = 1
+    if missing:
+        checks.append(quality.Check(name, "incompleto", missing))
+        unverified.append(f"{name}: {missing}")
+        status = max(status, 2)
     return status, violations, checks, unverified
 
 
@@ -1088,6 +1156,16 @@ def _removed_paths(root: Path, *revision: str) -> list[str]:
         out.append(tokens[index + 1])
         index += 3 if status.startswith(("R", "C")) else 2
     return out
+
+
+def materialize_index(root: Path) -> Path | None:
+    """Arbol del indice para analizar; None si git falla."""
+    return _index_overlay(root)
+
+
+def materialize_head(root: Path) -> Path | None:
+    """Arbol de HEAD para analizar; None si git falla."""
+    return _ref_overlay(root, "HEAD")
 
 
 def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
@@ -1232,6 +1310,8 @@ def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> in
     else:
         analysis = _run_analysis(root, options)
     ignored_rules, reasons = _parse_ignores(options.ignore)
+    rejected = ignored_rules & PROTECTED_RULES
+    ignored_rules -= PROTECTED_RULES
     status, violations, ignored = _apply_ignores(
         analysis.status, analysis.violations, ignored_rules
     )
@@ -1241,7 +1321,18 @@ def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> in
         ignored_rules=tuple(sorted(ignored_rules)),
         ignored_violations=tuple(ignored),
         ignore_reasons=tuple(reasons),
-        checks=tuple(analysis.checks),
+        checks=tuple(analysis.checks)
+        + (
+            (
+                quality.Check(
+                    "excepciones",
+                    "rechazado",
+                    f"no se puede ignorar: {', '.join(sorted(rejected))}",
+                ),
+            )
+            if rejected
+            else ()
+        ),
         unverified=tuple(analysis.unverified),
     )
     if as_json:

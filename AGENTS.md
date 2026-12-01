@@ -75,9 +75,12 @@ el estado en `incompleto` con exit 2.
 
 `--ignore <regla>[:motivo]` (repetible) destraba una regla puntual: el resto del
 gate sigue igual y el JSON conserva el hallazgo original en `ignored` con su
-`reason`. En proyectos externos, `--staged` audita el **contenido del índice**
-(no el working tree) y suma los borrados: si el cambio elimina el último test,
-`sin-tests` bloquea igual.
+`reason`. `comando-falla` y `sin-tests-ejecutados` **no** se pueden ignorar: un
+test rojo no es una excepción de política. En proyectos externos, `--staged`
+audita el **contenido del índice** (no el working tree) y suma los borrados: si
+el cambio elimina el último test, `sin-tests` bloquea igual. El gate del
+monorepo hace lo mismo con `--staged` y `--base`: materializa el índice o `HEAD`
+y no enlaza artefactos generados (`build`, `target`, `dist`).
 
 ### Verificación nativa (`--verify`)
 
@@ -91,11 +94,13 @@ Python; `tsc`, `npm test` y `npm run build` en Node; `go build` y
 `comando-falla`; un comando ausente deja el proyecto en `incompleto` con el
 detalle en `unverified`.
 
-Cero tests ejecutados también bloquea (`sin-tests-ejecutados`): `pytest` con
-exit 5 o `no tests ran`, una suite completa de `skipped`, y `go test` sin
-ningún `=== RUN`. Las aserciones se evalúan por caso: en Python, Java y Go cada
-test debe verificar algo por sí mismo, y un comentario, un string o un helper
-que nadie llama no cuentan como evidencia.
+Cada lenguaje tiene un control de tests obligatorio: si el proyecto no declara
+un comando de tests, el resultado es `incompleto`, no `aprobado`. Cero tests
+ejecutados también bloquea (`sin-tests-ejecutados`): `pytest` con exit 5 o
+`no tests ran`, una suite completa de `skipped`, `go test` sin `=== RUN`, y los
+conteos equivalentes de `cargo test`, `npm test` y Maven/Gradle. Las aserciones
+se evalúan por caso en Python, Java, Go, TypeScript/React y Rust: un comentario,
+un string o un helper que nadie llama no cuentan como evidencia.
 
 Para proyectos externos usa `python tools/lint.py --project <ruta> --validate`
 (o pasa la carpeta directo). El baseline portable no ejecuta tests ni cobertura;
@@ -110,6 +115,10 @@ TypeScript además exige JSDoc en exports.
 
 En TypeScript y React los alias de `tsconfig.json` (`paths`) se resuelven antes
 de validar capas: `@/view/render` y `../view/render` producen el mismo hallazgo.
+
+El chequeo de cobertura compara el reporte contra el inventario de producción
+del árbol evaluado: si un fuente elegible no aparece en el reporte, no se
+aprueba la cobertura.
 
 En todos los lenguajes, los puertos (`*Port`, `*UseCase`, `*Gateway`,
 `*Repository`, `*Service`, `*Controller`, `*View`, `*ViewModel`, `*Presenter`,

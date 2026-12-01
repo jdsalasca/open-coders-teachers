@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import cast
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -2421,6 +2422,245 @@ def test_rust_unwrap_solo_en_produccion() -> None:
     found = nullsafety.unwrap_violations([unit])
 
     check(len(found) == 1, str([(v.line, v.rule) for v in found]))
+
+
+def test_overlay_engine_lee_el_indice() -> None:
+    """El gate interno analiza lo staged aunque el archivo falte en el worktree."""
+    original = lint.ROOT
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            path = repo / "Java-teacher/src/main/java/app/A.java"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "package app;\n\nclass A {\n  void f(String value) {\n"
+                "    if (value == null) { return; }\n  }\n}\n",
+                encoding="utf-8",
+            )
+            _init_repo(repo)
+            _git(repo, "add", "-A")
+            path.unlink()
+            lint.ROOT = repo
+            overlay = portable_quality.materialize_index(repo)
+            check(overlay is not None, "no materializo el indice")
+            overlay = cast(Path, overlay)
+            try:
+                found = lint.overlay_engine(overlay, {"Java-teacher/src/main/java/app/A.java"})
+            finally:
+                shutil.rmtree(overlay, ignore_errors=True)
+    finally:
+        lint.ROOT = original
+
+    check(any(violation.rule == "comparacion-null" for violation in found), str(found))
+
+
+def test_overlay_engine_lee_el_commit() -> None:
+    """--base evalua el commit aunque la copia local este corregida."""
+    original = lint.ROOT
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            path = repo / "Java-teacher/src/main/java/app/A.java"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "package app;\n\nclass A {\n  void f(String value) {\n"
+                "    if (value == null) { return; }\n  }\n}\n",
+                encoding="utf-8",
+            )
+            _init_repo(repo)
+            _commit_all(repo, "base")
+            path.write_text("package app;\n\nclass A {\n}\n", encoding="utf-8")
+            lint.ROOT = repo
+            overlay = portable_quality.materialize_head(repo)
+            check(overlay is not None, "no materializo HEAD")
+            overlay = cast(Path, overlay)
+            try:
+                found = lint.overlay_engine(overlay, {"Java-teacher/src/main/java/app/A.java"})
+            finally:
+                shutil.rmtree(overlay, ignore_errors=True)
+    finally:
+        lint.ROOT = original
+
+    check(any(violation.rule == "comparacion-null" for violation in found), str(found))
+
+
+def test_overlay_no_enlaza_artefactos() -> None:
+    """La copia temporal no enlaza build/target/dist de la copia local."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        (repo / "build").mkdir()
+        (repo / "build" / "out.txt").write_text("local\n", encoding="utf-8")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        overlay = portable_quality.materialize_index(repo)
+        check(overlay is not None, "no materializo el indice")
+        overlay = cast(Path, overlay)
+        try:
+            check(not (overlay / "build").exists(), "enlazo un artefacto generado")
+            check((overlay / "app.py").is_file(), "no materializo el indice")
+        finally:
+            shutil.rmtree(overlay, ignore_errors=True)
+
+
+def _proyecto_con_test_rojo(repo: Path) -> None:
+    """Proyecto limpio con un test que falla por comportamiento."""
+    (repo / "pyproject.toml").write_text('[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8")
+    (repo / "app.py").write_text(
+        '"""App."""\n\n\ndef value() -> int:\n    """Dos."""\n    return 2\n',
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text(
+        '"""Tests."""\n\nfrom app import value\n\n\ndef test_value() -> None:\n'
+        '    """Valor."""\n    assert value() == 1\n',
+        encoding="utf-8",
+    )
+
+
+def test_cli_verify_sin_validate_bloquea() -> None:
+    """--project --verify sin --validate tampoco aprueba un test rojo."""
+    if not (has_tool("ruff") and has_tool("pytest")):
+        skip_test("faltan ruff o pytest: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_con_test_rojo(repo)
+        _commit_all(repo, "base")
+
+        proc = _cli("--project", str(repo), "--ignore", "S101", "--verify", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1: {proc.stdout[:300]}")
+    check(
+        any(violation["rule"] == "comando-falla" for violation in payload["violations"]),
+        str(payload["violations"]),
+    )
+
+
+def test_ignore_comando_falla_no_destraba() -> None:
+    """Un test rojo no se puede ignorar con --ignore comando-falla."""
+    if not (has_tool("ruff") and has_tool("pytest")):
+        skip_test("faltan ruff o pytest: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_con_test_rojo(repo)
+        _commit_all(repo, "base")
+
+        proc = _cli(
+            "--project",
+            str(repo),
+            "--validate",
+            "--ignore",
+            "comando-falla",
+            "--verify",
+            "--json",
+        )
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1: {proc.stdout[:300]}")
+    check(
+        any(violation["rule"] == "comando-falla" for violation in payload["violations"]),
+        str(payload["violations"]),
+    )
+    check(
+        any(
+            item["name"] == "excepciones" and item["status"] == "rechazado"
+            for item in payload["checks"]
+        ),
+        str(payload["checks"]),
+    )
+
+
+def test_verify_node_sin_tests_es_incompleto() -> None:
+    """Un build solo de sintaxis no reemplaza a los tests obligatorios."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "package.json").write_text(
+            '{"name": "x", "scripts": {"build": "true"}}', encoding="utf-8"
+        )
+        project = lint.Project("node", folder, [])
+
+        status, violations, checks, unverified = portable_quality._verify_project(project, folder)
+
+    check(status == 2, f"esperaba 2, obtuve {status}")
+    check(not violations, str(violations))
+    check(any(item.status == "incompleto" for item in checks), str(checks))
+    check(any("sin comando de tests" in item for item in unverified), str(unverified))
+
+
+def test_zero_tests_otros_runners() -> None:
+    """Cargo, npm y Maven tambien detectan cero casos ejecutados."""
+    check(
+        bool(
+            portable_quality._zero_tests(
+                "cargo test", "test result: ok. 0 passed; 0 failed; 3 ignored", 0
+            )
+        ),
+        "cargo",
+    )
+    check(bool(portable_quality._zero_tests("npm test", "No tests found", 0)), "npm")
+    check(bool(portable_quality._zero_tests("mvn test", "Tests run: 0, Failures: 0", 0)), "mvn")
+    check(
+        not portable_quality._zero_tests(
+            "cargo test", "test result: ok. 3 passed; 0 failed; 0 ignored", 0
+        ),
+        "cargo con tests",
+    )
+
+
+def test_assertions_typescript_rust_y_python_anidado() -> None:
+    """Un caso vacio al lado de uno bueno sigue bloqueando, en cada parser."""
+    casos = [
+        (
+            "typescript",
+            "a.test.ts",
+            'it("a", () => { expect(1).toBe(1); });\nit("b", () => { run(); });\n',
+            1,
+        ),
+        (
+            "rust",
+            "src/lib.rs",
+            "#[test]\nfn a() { assert_eq!(1, 1); }\n\n#[test]\nfn b() { run(); }\n",
+            1,
+        ),
+        (
+            "python",
+            "tests/test_a.py",
+            "def test_a():\n    def helper():\n        assert True\n    pass\n",
+            1,
+        ),
+    ]
+    for language, relative, text, esperados in casos:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            found = test_quality.analyze(root, language)
+        sin_assert = [violation for violation in found if violation.rule == "test-sin-assert"]
+        check(len(sin_assert) == esperados, f"{language}: {found}")
+
+
+def test_coverage_inventario_detecta_ausente() -> None:
+    """Un archivo de produccion fuera del reporte impide aprobar cobertura."""
+    original = coverage_gate.ROOT
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "python-teacher" / "src").mkdir(parents=True)
+            (root / "python-teacher" / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "python-teacher" / "src" / "b.py").write_text("x = 1\n", encoding="utf-8")
+            coverage_gate.ROOT = root
+            missing = coverage_gate.missing_files("python", {"src/a.py": 100.0})
+    finally:
+        coverage_gate.ROOT = original
+
+    check(missing == ["python-teacher/src/b.py"], str(missing))
 
 
 if __name__ == "__main__":
