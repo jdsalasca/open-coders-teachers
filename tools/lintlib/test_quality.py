@@ -75,6 +75,171 @@ def _violation(relative: str, rule: str, message: str) -> quality.Violation:
     return quality.Violation(relative, 1, 1, "tests", rule, message, "test-quality", False)
 
 
+def _violation_at(relative: str, line: int, rule: str, message: str) -> quality.Violation:
+    """Violacion de tests en una linea concreta."""
+    return quality.Violation(relative, line, 1, "tests", rule, message, "test-quality", False)
+
+
+def _line(text: str, position: int) -> int:
+    """Linea 1-based de una posicion."""
+    return text.count("\n", 0, position) + 1
+
+
+def _code_only(text: str, language: str) -> str:
+    """Quita comentarios y literales, conservando los saltos de linea.
+
+    Una asercion escrita en un comentario o en un string no es evidencia.
+    """
+    out: list[str] = []
+    index = 0
+    size = len(text)
+    line_comment = "#" if language == "python" else "//"
+    while index < size:
+        triple = text[index : index + 3]
+        if triple in {'"""', "'''"}:
+            end = text.find(triple, index + 3)
+            end = size if end < 0 else end + 3
+            out.append("".join("\n" if char == "\n" else " " for char in text[index:end]))
+            index = end
+            continue
+        if text.startswith(line_comment, index):
+            end = text.find("\n", index)
+            end = size if end < 0 else end
+            out.append(" " * (end - index))
+            index = end
+            continue
+        if language != "python" and text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            end = size if end < 0 else end + 2
+            out.append("".join("\n" if char == "\n" else " " for char in text[index:end]))
+            index = end
+            continue
+        if text[index] in {'"', "'", "`"}:
+            quote = text[index]
+            end = index + 1
+            while end < size and text[end] != quote:
+                end += 2 if text[end] == "\\" else 1
+            out.append(" ")
+            index = min(end, size - 1) + 1
+            continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def _block(text: str, open_at: int) -> str:
+    """Contenido entre llaves desde la apertura."""
+    depth = 0
+    for index in range(open_at, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_at + 1 : index]
+    return text[open_at + 1 :]
+
+
+GO_TEST = re.compile(r"(?m)^func\s+(Test\w+)\s*\(")
+GO_FUNC = re.compile(r"(?m)^func\s+([A-Za-z_]\w*)\s*\(")
+GO_ASSERTIONS = re.compile(r"t\.(?:Error|Fatal|Fail|Errorf|Fatalf)|(?:assert|require)\.")
+
+
+def _go_asserting_functions(root: Path) -> set[str]:
+    """Funciones Go del proyecto que fallan el test cuando algo no se cumple."""
+    helpers: set[str] = set()
+    for path in root.rglob("*.go"):
+        relative = path.relative_to(root).as_posix()
+        if _skip(relative):
+            continue
+        code = _code_only(path.read_text(encoding="utf-8", errors="replace"), "go")
+        for match in GO_FUNC.finditer(code):
+            brace = code.find("{", match.end())
+            if brace >= 0 and GO_ASSERTIONS.search(_block(code, brace)):
+                helpers.add(match.group(1))
+    return helpers
+
+
+def _go_tests_without_assert(text: str, helpers: set[str]) -> list[int]:
+    """Lineas de tests Go que no verifican ni por si mismos ni por helper."""
+    code = _code_only(text, "go")
+    out: list[int] = []
+    for match in GO_TEST.finditer(code):
+        brace = code.find("{", match.end())
+        if brace < 0:
+            continue
+        body = _block(code, brace)
+        if GO_ASSERTIONS.search(body):
+            continue
+        called = {item.group(1) for item in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", body)}
+        if called & helpers or any(name.startswith(("assert", "require")) for name in called):
+            continue
+        out.append(_line(code, match.start()))
+    return out
+
+
+def _node_names(node: ast.AST) -> str:
+    """Nombre completo de una llamada: ``self.assertEqual`` o ``assert_that``."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _node_names(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    return ""
+
+
+def _raises_assertion(node: ast.Raise) -> bool:
+    """True si el raise es un AssertionError (directo o por nombre)."""
+    names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+    return any("AssertionError" in name or name.startswith("assert") for name in names)
+
+
+def _assert_helpers(tree: ast.Module) -> set[str]:
+    """Funciones del archivo que fallan cuando la condicion no se cumple."""
+    helpers: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for child in ast.walk(node):
+            if isinstance(child, ast.Assert) or (
+                isinstance(child, ast.Raise) and _raises_assertion(child)
+            ):
+                helpers.add(node.name)
+                break
+    return helpers
+
+
+def _node_has_assert(node: ast.FunctionDef | ast.AsyncFunctionDef, helpers: set[str]) -> bool:
+    """True si el cuerpo del test verifica algo por si mismo."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Assert):
+            return True
+        if isinstance(child, ast.Call):
+            name = _node_names(child.func)
+            if name and (name.startswith("assert") or name.startswith("self.assert")):
+                return True
+            if name and (name.endswith("raises") or name in helpers):
+                return True
+    return False
+
+
+def _python_tests_without_assert(text: str) -> list[int]:
+    """Lineas de tests Python sin asercion; cada caso cuenta por separado."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    helpers = _assert_helpers(tree)
+    out = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.startswith("test")
+        and not _node_has_assert(node, helpers)
+    ]
+    return sorted(out)
+
+
 def _has_assertion(language: str, text: str) -> bool:
     """True si el test verifica algo de verdad.
 
@@ -84,7 +249,7 @@ def _has_assertion(language: str, text: str) -> bool:
     """
     if language == "python":
         return _python_assertion(text)
-    return bool(ASSERTIONS[language].search(text))
+    return bool(ASSERTIONS[language].search(_code_only(text, language)))
 
 
 def _python_assertion(text: str) -> bool:
@@ -115,7 +280,9 @@ def _call_name(node: ast.expr) -> str:
     return ""
 
 
-def _file_violations(path: Path, root: Path, language: str) -> list[quality.Violation]:
+def _file_violations(
+    path: Path, root: Path, language: str, helpers: set[str] | None = None
+) -> list[quality.Violation]:
     """Tamano, cantidad y aserciones de un archivo de test."""
     relative = path.relative_to(root).as_posix()
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -123,7 +290,8 @@ def _file_violations(path: Path, root: Path, language: str) -> list[quality.Viol
     lines = text.count("\n") + 1
     if lines > 400:
         out.append(_violation(relative, "test-largo", f"test de {lines} lineas; divide por caso"))
-    tests = len(TEST_PATTERNS[language].findall(text))
+    code = _code_only(text, language)
+    tests = len(TEST_PATTERNS[language].findall(code))
     if tests > 15:
         out.append(
             _violation(
@@ -132,8 +300,16 @@ def _file_violations(path: Path, root: Path, language: str) -> list[quality.Viol
                 f"test con {tests} casos; divide por responsabilidad",
             )
         )
-    if tests and not _has_assertion(language, text):
-        out.append(_violation(relative, "test-sin-assert", "test sin aserciones"))
+    missing: list[int] = []
+    if language == "python":
+        missing = _python_tests_without_assert(text)
+    elif language == "go":
+        missing = _go_tests_without_assert(text, helpers or set())
+    elif tests and not ASSERTIONS[language].search(code):
+        missing = [1]
+    out.extend(
+        _violation_at(relative, line, "test-sin-assert", "test sin aserciones") for line in missing
+    )
     return out
 
 
@@ -145,6 +321,7 @@ def analyze(root: Path, language: str) -> list[quality.Violation]:
     if not files:
         return [_violation(".", "sin-tests", "no encontre tests")]
     out: list[quality.Violation] = []
+    helpers = _go_asserting_functions(root) if language == "go" else None
     for path in files:
-        out.extend(_file_violations(path, root, language))
+        out.extend(_file_violations(path, root, language, helpers))
     return quality.dedupe(out)

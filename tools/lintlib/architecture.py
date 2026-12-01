@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,9 +233,52 @@ def rust_sources(root: Path) -> list[Source]:
     return out
 
 
+def _jsonc(text: str) -> str:
+    """JSON con comentarios y comas finales, como acepta tsconfig."""
+    without_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r",\s*([}\]])", r"\1", without_comments)
+
+
+def _ts_aliases(root: Path) -> list[tuple[str, list[str]]]:
+    """Alias de tsconfig.json: prefijo (``@/*``) y destinos resueltos."""
+    manifest = root / "tsconfig.json"
+    try:
+        data = json.loads(_jsonc(manifest.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return []
+    options = data.get("compilerOptions") if isinstance(data, dict) else None
+    if not isinstance(options, dict):
+        return []
+    base = str(options.get("baseUrl", ".")).strip("/")
+    paths = options.get("paths")
+    if not isinstance(paths, dict):
+        return []
+    out: list[tuple[str, list[str]]] = []
+    for prefix, targets in paths.items():
+        if not isinstance(targets, list):
+            continue
+        resolved = [posixpath.normpath(posixpath.join(base, str(target))) for target in targets]
+        out.append((str(prefix), resolved))
+    return out
+
+
+def _ts_target(imported: str, aliases: list[tuple[str, list[str]]]) -> str:
+    """Ruta del import TS: relativa tal cual, alias resuelto, paquete vacio."""
+    if imported.startswith((".", "/")):
+        return imported
+    for prefix, targets in aliases:
+        if prefix.endswith("*") and imported.startswith(prefix[:-1]):
+            rest = imported[len(prefix) - 1 :]
+            return targets[0].replace("*", rest)
+        if imported == prefix:
+            return targets[0]
+    return ""
+
+
 def ts_sources(root: Path) -> list[Source]:
     """Fuentes TypeScript/React de produccion."""
     out: list[Source] = []
+    aliases = _ts_aliases(root)
     for path in sorted(root.rglob("*")):
         if path.suffix not in {".ts", ".tsx"}:
             continue
@@ -241,12 +286,12 @@ def ts_sources(root: Path) -> list[Source]:
         if _skip(relative) or relative.endswith((".config.ts", ".config.tsx")):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        imports = tuple(
-            (match.group(1), _line(text, match.start()))
-            for match in IMPORT_TS.finditer(text)
-            if match.group(1).startswith((".", "/"))
-        )
-        out.append(Source(relative, _kind(relative), imports, _is_dto(relative)))
+        imports: list[tuple[str, int]] = []
+        for match in IMPORT_TS.finditer(text):
+            target = _ts_target(match.group(1), aliases)
+            if target:
+                imports.append((target, _line(text, match.start())))
+        out.append(Source(relative, _kind(relative), tuple(imports), _is_dto(relative)))
     return out
 
 

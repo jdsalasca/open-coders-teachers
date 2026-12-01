@@ -26,9 +26,10 @@ import re
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
-from lintlib import abstractions
+from lintlib import abstractions, architecture, java_quality, test_quality
 from lintlib.audit import (  # noqa: F401 - reexportado para tests y CLI
     AUDIT,
     MUTATION,
@@ -190,6 +191,11 @@ def execute(
         return go_cover(cmd, lang)
     argv = list(cmd.validate_argv) if validate and cmd.validate_argv else None
     return run(cmd, lang, files, argv)
+
+
+def tool_missing(code: int | None, output: str) -> bool:
+    """True si el comando no arranco: herramienta ausente, no hallazgo."""
+    return code is None or code == 127 or "command not found" in output
 
 
 # Marcadores de código generado sin cuidado. "needs" es la marca de
@@ -374,6 +380,12 @@ def repo_violations(lines: list[str]) -> list[Violation]:
     parsed = 0
     for line in lines:
         stripped = line.strip()
+        if stripped.startswith("[X] falta"):
+            # Una herramienta ausente no es un hallazgo: el estado 2 lo reporta.
+            label = stripped[3:].strip()
+            failed = False
+            parsed = 0
+            continue
         if stripped.startswith("[X]"):
             if failed and parsed == 0:
                 out.append(repo_fallback(label))
@@ -410,9 +422,25 @@ def abstraction_violations(lang: Lang) -> list[Violation]:
     return abstractions.analyze(ROOT / lang.folder, lang.name, lang.folder)
 
 
+def engine_violations(lang: Lang) -> list[Violation]:
+    """Analisis estructural propio: capas, tests y reglas del gate por lenguaje.
+
+    Corre en todos los modos, incluido ``--fast``: mira archivos, no herramientas.
+    """
+    folder = ROOT / lang.folder
+    language = "typescript" if lang.name == "react" else lang.name
+    found: list[Violation] = []
+    if lang.name == "java":
+        found.extend(java_quality.analyze(folder))
+    elif language in {"python", "go", "typescript", "rust"}:
+        found.extend(architecture.analyze(folder, language))
+        found.extend(test_quality.analyze(folder, language))
+    return [replace(violation, path=f"{lang.folder}/{violation.path}") for violation in found]
+
+
 def architecture_lines(lang: Lang) -> tuple[int, list[str]]:
     """Estado y lineas de las reglas de arquitectura del lenguaje."""
-    found = abstraction_violations(lang)
+    found = [*abstraction_violations(lang), *engine_violations(lang)]
     lines = [f"  {item.path}:{item.line}: {item.message} [{item.rule}]" for item in found]
     return (1 if found else 0), lines
 
@@ -440,7 +468,7 @@ def report(
         if not should_run(cmd, lang, files):
             continue
         code, output = execute(cmd, lang, files)
-        if code is None:
+        if tool_missing(code, output):
             lines.append(output)
             return 2, lines
         if code != 0:
@@ -465,7 +493,7 @@ def report_validate(
     slop_status, slop_lines = slop_check(files)
     status = max(status, slop_status)
     violations = gate_violations(size_lines, slop_lines)
-    arch = abstraction_violations(lang)
+    arch = [*abstraction_violations(lang), *engine_violations(lang)]
     violations.extend(arch)
     if arch:
         status = 1
@@ -475,20 +503,8 @@ def report_validate(
         if not should_run(cmd, lang, files):
             continue
         code, output = execute(cmd, lang, files, True)
-        if code is None:
+        if tool_missing(code, output):
             lines.append(output)
-            violations.append(
-                Violation(
-                    lang.folder,
-                    1,
-                    1,
-                    "calidad",
-                    "herramienta",
-                    output,
-                    "gate",
-                    False,
-                )
-            )
             return 2, lines, violations
         violations.extend(parse_command(cmd, output, code, lang.folder))
         if code != 0:
@@ -731,6 +747,15 @@ def _print_ignored(ignored: list[Violation], rules: set[str], reasons: dict[str,
     print(f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de {detail}")
 
 
+def merge_status(
+    status: int, repo_status: int, records: list[dict[str, object]], validate: bool
+) -> int:
+    """Estado final: un hallazgo real gana sobre una herramienta ausente."""
+    findings = any(record["status"] == 1 for record in records)
+    merged = max(status, repo_status)
+    return 1 if not validate and merged == 2 and findings else merged
+
+
 def lint_all(
     args: argparse.Namespace,
     by_lang: dict[str, list[str]],
@@ -746,7 +771,7 @@ def lint_all(
 
     status, records, violations = run_languages(args, by_lang, banned, validate)
     repo_status, repo_lines = repo_checks(files, args.fix or args.unsafe)
-    status = max(status, repo_status)
+    status = merge_status(status, repo_status, records, validate)
     if validate:
         violations.extend(repo_violations(repo_lines))
     records.append(

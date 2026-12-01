@@ -865,6 +865,7 @@ def test_java_arquitectura() -> None:
         )
         (main / "service" / "UserService.java").write_text(
             "package com.x.service;\n"
+            "import org.springframework.stereotype.Service;\n"
             "import com.x.repo.UserRepository;\n"
             "import com.x.web.dto.Dtos;\n"
             "public class UserService {\n"
@@ -881,7 +882,9 @@ def test_java_arquitectura() -> None:
             encoding="utf-8",
         )
         (main / "web" / "UserController.java").write_text(
-            "package com.x.web;\npublic class UserController {}\n",
+            "package com.x.web;\n"
+            "import org.springframework.web.bind.annotation.RestController;\n"
+            "public class UserController {}\n",
             encoding="utf-8",
         )
 
@@ -2165,6 +2168,259 @@ class A {
         ],
         str(reglas),
     )
+
+
+def test_java_rule_en_gate_del_repo() -> None:
+    """La regla Java corre tambien en el gate del monorepo, no solo en --project."""
+    original = lint.ROOT
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "Java-teacher" / "src/main/java/app/A.java"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "package app;\n\nclass A {\n"
+                "  void f(String value) {\n"
+                "    if (value == null) { return; }\n"
+                "  }\n}\n",
+                encoding="utf-8",
+            )
+            lint.ROOT = root
+            lang = next(item for item in lint.LANGS if item.name == "java")
+            found = lint.engine_violations(lang)
+    finally:
+        lint.ROOT = original
+
+    rules = {violation.rule for violation in found}
+    check("comparacion-null" in rules, str(rules))
+    check(all(violation.path.startswith("Java-teacher/") for violation in found), str(found))
+
+
+def test_java_comparacion_null_completa() -> None:
+    """Parentesis, tests y cada predicado cuentan; comentarios y strings no."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        main = root / "src/main/java/app/A.java"
+        main.parent.mkdir(parents=True)
+        main.write_text(
+            "package app;\n\nclass A {\n"
+            "  void f(String value) {\n"
+            "    if (value == (null)) { return; }\n"
+            "    if ((null) != value) { return; }\n"
+            "    list.stream().filter(x -> x != null).count();\n"
+            "    list.stream().filter(x -> x != null && x != null).count();\n"
+            "    // x -> x != null\n"
+            '    String s = "x != null";\n'
+            "    list.stream().filter(Objects::nonNull).count();\n"
+            "  }\n}\n",
+            encoding="utf-8",
+        )
+        test_file = root / "src/test/java/app/ATest.java"
+        test_file.parent.mkdir(parents=True)
+        test_file.write_text(
+            "package app;\n\nclass ATest {\n"
+            "  void a(String value) {\n"
+            "    if (value == null) { return; }\n"
+            "  }\n}\n",
+            encoding="utf-8",
+        )
+        found = [
+            violation
+            for violation in java_quality.analyze(root)
+            if violation.rule in {"comparacion-null", "null-lambda"}
+        ]
+
+    comparaciones = [violation for violation in found if violation.rule == "comparacion-null"]
+    lambdas = [violation for violation in found if violation.rule == "null-lambda"]
+    check(len(comparaciones) == 4, str([(v.path, v.line) for v in comparaciones]))
+    check(len(lambdas) == 2, str([(v.path, v.line) for v in lambdas]))
+    check(
+        any(violation.path == "src/test/java/app/ATest.java" for violation in comparaciones),
+        "no miro src/test/java",
+    )
+
+
+def test_java_spring_solo_con_imports() -> None:
+    """Un adaptador sin Spring no esta obligado a llevar anotaciones."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "src/main/java/app/web/TaskController.java"
+        path.parent.mkdir(parents=True)
+        path.write_text("package app.web;\n\npublic class TaskController {\n}\n", encoding="utf-8")
+        found = java_quality.analyze(root)
+    check(not any(violation.rule == "spring-controller" for violation in found), str(found))
+
+
+def test_verify_cero_tests_python() -> None:
+    """Un archivo con nombre de test pero sin casos no aprueba la verificacion."""
+    if not (has_tool("ruff") and has_tool("pytest")):
+        skip_test("faltan ruff o pytest: corre tools/setup.ps1")
+        return
+    for body, motivo in (
+        ('"""Tests."""\n\n\ndef helper():\n    return 1\n', "no recolecto"),
+        (
+            '"""Tests."""\n\nimport pytest\n\npytestmark = pytest.mark.skip("x")\n\n\n'
+            'def test_a() -> None:\n    """A."""\n    assert True\n',
+            "se omitieron",
+        ),
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            (repo / "pyproject.toml").write_text(
+                '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+            )
+            (repo / "app.py").write_text(
+                '"""App."""\n\n\ndef value() -> int:\n    """Uno."""\n    return 1\n',
+                encoding="utf-8",
+            )
+            (repo / "tests").mkdir()
+            (repo / "tests" / "test_app.py").write_text(body, encoding="utf-8")
+            _commit_all(repo, "base")
+
+            proc = _cli(
+                "--project",
+                str(repo),
+                "--validate",
+                "--ignore",
+                "S101",
+                "--verify",
+                "--json",
+            )
+
+        payload = json.loads(proc.stdout)
+        context = payload.get("checks", [])
+        encontrado = any(
+            violation["rule"] == "sin-tests-ejecutados" for violation in payload["violations"]
+        )
+        check(encontrado, f"{motivo}: {context}")
+
+
+def test_verify_cero_tests_go() -> None:
+    """Go sin tests ejecutados bloquea igual."""
+    if not has_tool("go"):
+        skip_test("go no esta instalado")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "go.mod").write_text("module example.com/x\n\ngo 1.22\n", encoding="utf-8")
+        (repo / "app.go").write_text("package x\n\nfunc Value() int { return 1 }\n")
+        (repo / "app_test.go").write_text("package x\n\nfunc helper() int { return 1 }\n")
+        _commit_all(repo, "base")
+
+        proc = _cli("--project", str(repo), "--validate", "--verify", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(
+        any(violation["rule"] == "sin-tests-ejecutados" for violation in payload["violations"]),
+        str(payload["violations"]),
+    )
+
+
+def test_verify_comandos_por_lenguaje() -> None:
+    """Go usa -race y build; Java reconoce Gradle; Python corre mypy si lo declara."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "go.mod").write_text("module example.com/x\n", encoding="utf-8")
+        go = portable_quality._native_commands(lint.Project("go", folder, []))
+        check(any("-race" in command.argv for command in go), str(go))
+        check(any(command.label == "go build" for command in go), str(go))
+
+        (folder / "gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+        java = portable_quality._native_commands(lint.Project("java", folder, []))
+        check(any(command.argv[0] == "./gradlew" for command in java), str(java))
+
+        (folder / "pyproject.toml").write_text("[tool.mypy]\nstrict = true\n", encoding="utf-8")
+        python = portable_quality._native_commands(lint.Project("python", folder, []))
+        check(any(command.label == "mypy" for command in python), str(python))
+
+
+def test_architecture_typescript_alias() -> None:
+    """El alias del tsconfig se resuelve igual que la ruta relativa."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "tsconfig.json").write_text(
+            '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}',
+            encoding="utf-8",
+        )
+        for name in ("domain", "web", "infrastructure"):
+            (root / "src" / name).mkdir(parents=True)
+        (root / "src/domain/model.ts").write_text(
+            'import { render } from "../web/render";\nexport const model = 1;\n',
+            encoding="utf-8",
+        )
+        (root / "src/domain/alias.ts").write_text(
+            'import { render } from "@/web/render";\nexport const alias = 1;\n',
+            encoding="utf-8",
+        )
+        (root / "src/domain/Button.tsx").write_text(
+            'import { api } from "@/infrastructure/api";\nexport const Button = () => null;\n',
+            encoding="utf-8",
+        )
+        (root / "src/web/render.ts").write_text("export const render = 1;\n", encoding="utf-8")
+        (root / "src/infrastructure/api.ts").write_text("export const api = 1;\n", encoding="utf-8")
+        found = architecture.analyze(root, "typescript")
+
+    dependencias = {(violation.path, violation.rule) for violation in found}
+    check(("src/domain/model.ts", "capa-dependencia") in dependencias, str(dependencias))
+    check(("src/domain/alias.ts", "capa-dependencia") in dependencias, str(dependencias))
+    check(("src/domain/Button.tsx", "capa-dependencia") in dependencias, str(dependencias))
+
+
+def test_assertions_por_caso() -> None:
+    """Comentarios y strings no son evidencia; cada caso cuenta por separado."""
+    casos = [
+        ("python", "tests/test_a.py", "def test_a():\n    pass\n", 1),
+        (
+            "python",
+            "tests/test_a.py",
+            "def helper():\n    assert True\n\n\ndef test_a():\n    pass\n",
+            1,
+        ),
+        ("python", "tests/test_a.py", "def test_a():\n    assert value() == 1\n", 0),
+        ("go", "app_test.go", 'package x\n\nfunc TestA(t *testing.T) {\n\t// t.Error("x")\n}\n', 1),
+        ("go", "app_test.go", 'package x\n\nfunc TestA(t *testing.T) {\n\tt.Error("x")\n}\n', 0),
+        ("rust", "src/lib.rs", "#[test]\nfn a() {\n    // assert_eq!(1, 1);\n}\n", 1),
+        ("rust", "src/lib.rs", "#[test]\nfn a() {\n    assert_eq!(1, 1);\n}\n", 0),
+        (
+            "typescript",
+            "a.test.ts",
+            'it("a", () => {\n  // expect(1).toBe(1);\n});\n',
+            1,
+        ),
+        ("typescript", "a.test.ts", 'it("a", () => {\n  expect(1).toBe(1);\n});\n', 0),
+    ]
+    for language, relative, text, esperados in casos:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            found = test_quality.analyze(root, language)
+        sin_assert = [violation for violation in found if violation.rule == "test-sin-assert"]
+        check(len(sin_assert) == esperados, f"{language} {relative}: {found}")
+
+
+def test_repo_no_reporta_herramienta_ausente() -> None:
+    """Una herramienta que falta no se convierte en hallazgo."""
+    found = lint.repo_violations(["[X] falta 'ls-lint' (ver README)"])
+
+    check(not found, str(found))
+
+
+def test_rust_unwrap_solo_en_produccion() -> None:
+    """Unwrap dentro de #[cfg(test)] no es deuda de produccion."""
+    unit = solid.Unit(
+        "src/service.rs",
+        "fn f() {\n    x.unwrap();\n}\n\n#[cfg(test)]\nmod tests {\n"
+        "    fn a() {\n        y.unwrap();\n    }\n}\n",
+        (),
+    )
+
+    found = nullsafety.unwrap_violations([unit])
+
+    check(len(found) == 1, str([(v.line, v.rule) for v in found]))
 
 
 if __name__ == "__main__":

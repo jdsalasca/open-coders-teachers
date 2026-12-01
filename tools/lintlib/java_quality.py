@@ -145,6 +145,14 @@ def scan(root: Path) -> list[JavaFile]:
     return [_parse(path, root) for path in sorted(base.rglob("*.java"))]
 
 
+def scan_tests(root: Path) -> list[JavaFile]:
+    """Fuentes de src/test/java, ordenadas por ruta."""
+    base = root / "src" / "test" / "java"
+    if not base.is_dir():
+        return []
+    return [_parse(path, root) for path in sorted(base.rglob("*.java"))]
+
+
 def package_kind(package: str) -> str:
     """Capa de un paquete por su nombre."""
     parts = package.split(".")
@@ -193,10 +201,14 @@ def _has_annotation(java_type: JavaType, *names: str) -> bool:
 def spring_violations(file: JavaFile) -> list[quality.Violation]:
     """Anotaciones Spring e inyeccion por constructor."""
     kind = package_kind(file.package)
+    uses_spring = any(
+        imported.startswith("org.springframework") for imported, _line in file.imports
+    )
     out: list[quality.Violation] = []
     for java_type in file.types:
         if (
             kind == "web"
+            and uses_spring
             and java_type.name.endswith("Controller")
             and not _has_annotation(java_type, "@RestController", "@Controller")
         ):
@@ -204,6 +216,7 @@ def spring_violations(file: JavaFile) -> list[quality.Violation]:
             out.append(_violation(file, java_type.line, SPRING_CONTROLLER, message))
         if (
             kind == "service"
+            and uses_spring
             and java_type.name.endswith("Service")
             and not _has_annotation(java_type, "@Service")
         ):
@@ -290,7 +303,7 @@ def missing_assertions(relative: str, text: str) -> list[quality.Violation]:
     for block in blocks[1:]:
         start = text.find(block, position)
         position = start + len(block)
-        if ASSERT_RE.search(block):
+        if ASSERT_RE.search(_java_code(block)):
             continue
         message = "test sin asercion; verifica el comportamiento"
         out.append(_path_violation(relative, _line(text, start), TEST_NO_ASSERT, message))
@@ -306,12 +319,12 @@ def test_file_violations(path: Path, root: Path) -> list[quality.Violation]:
     if lines > 400:
         message = f"test de {lines} lineas; divide por caso"
         out.append(_path_violation(relative, 1, TEST_LARGE, message))
-    tests = len(TEST_RE.findall(text))
+    tests = len(TEST_RE.findall(_java_code(text)))
     if tests > 15:
         message = f"test con {tests} casos; divide por responsabilidad"
         out.append(_path_violation(relative, 1, TEST_GIANT, message))
     out.extend(missing_assertions(relative, text))
-    if "Thread.sleep" in text:
+    if "Thread.sleep" in _java_code(text):
         out.append(
             _path_violation(
                 relative,
@@ -320,7 +333,7 @@ def test_file_violations(path: Path, root: Path) -> list[quality.Violation]:
                 "Thread.sleep en un test lo vuelve lento y fragil; usa un reloj o un await",
             )
         )
-    if "@Mock" in text and "MockitoExtension" not in text:
+    if "@Mock" in _java_code(text) and "MockitoExtension" not in text:
         out.append(
             _path_violation(
                 relative,
@@ -378,7 +391,7 @@ SECRET_RE = re.compile(
     r'(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b\s*=\s*"([^"\n]{6,})"'
 )
 RANDOM_RE = re.compile(r"\bMath\s*\.\s*random\s*\(")
-NULL_COMPARISON_RE = re.compile(r"(?:==|!=)\s*null\b|\bnull\s*(?:==|!=)")
+NULL_COMPARISON_RE = re.compile(r"(?:==|!=)\s*\(?\s*null\s*\)?|\bnull\s*\)?\s*(?:==|!=)")
 SENSITIVE_NAME_RE = re.compile(r"(?i)(token|secret|password|session|nonce)")
 DOONNEXT_RE = re.compile(
     r"\.\s*doOnNext\s*\(\s*\w+\s*->\s*[^)]*\.(?:add|set|put|remove|sort|clear)\s*\("
@@ -426,7 +439,6 @@ STYLE_RULES: HitRules = (
         OPTIONAL_PRESENT,
         "Optional.ofNullable(x).isPresent() es Objects.nonNull(x)",
     ),
-    (NULL_LAMBDA_RE, NULL_LAMBDA, "en un predicado usa Objects::isNull o Objects::nonNull"),
     (
         OBJECTMAPPER_RE,
         OBJECTMAPPER_MANUAL,
@@ -548,21 +560,29 @@ def _java_code(text: str) -> str:
     return "".join(out)
 
 
-def _null_comparison_violations(file: JavaFile) -> list[quality.Violation]:
-    """Comparaciones directas con null: la convencion usa Objects.isNull/nonNull."""
+NULL_COMPARISON_MESSAGE = (
+    "compara con isNull(x)/nonNull(x) e importa java.util.Objects de forma estatica"
+)
+NULL_LAMBDA_MESSAGE = "en un predicado usa Objects::isNull o Objects::nonNull"
+
+
+def _null_violations(file: JavaFile) -> list[quality.Violation]:
+    """Comparaciones directas con null, una por cada ocurrencia.
+
+    En un predicado (``x -> x != null``) la regla es ``null-lambda``; fuera de
+    el, ``comparacion-null``. Se mira el codigo sin comentarios ni literales.
+    """
     code = _java_code(file.text)
     out: list[quality.Violation] = []
     for match in NULL_COMPARISON_RE.finditer(code):
         before = code[max(0, match.start() - 40) : match.start()]
-        if re.search(r"->\s*\w+\s*$", before):
-            # El predicado tiene su propia regla (null-lambda).
-            continue
+        rule = NULL_LAMBDA if re.search(r"->\s*\w+\s*$", before) else NULL_COMPARISON
+        message = NULL_LAMBDA_MESSAGE if rule is NULL_LAMBDA else NULL_COMPARISON_MESSAGE
+        line = _line(code, match.start())
+        column = match.start() - code.rfind("\n", 0, match.start())
         out.append(
-            _path_violation(
-                file.relative,
-                _line(code, match.start()),
-                NULL_COMPARISON,
-                "compara con isNull(x)/nonNull(x) e importa java.util.Objects de forma estatica",
+            quality.Violation(
+                file.relative, line, column, rule.category, rule.name, message, "java", False
             )
         )
     return out
@@ -571,7 +591,7 @@ def _null_comparison_violations(file: JavaFile) -> list[quality.Violation]:
 def strict_violations(file: JavaFile) -> list[quality.Violation]:
     """Reglas de exigencia que no cubre ninguna herramienta externa."""
     out: list[quality.Violation] = _annotation_violations(file)
-    out.extend(_null_comparison_violations(file))
+    out.extend(_null_violations(file))
     out.extend(_first_hits(file, FIRST_HIT_RULES))
     out.extend(_secret_violations(file))
     out.extend(_sensitive_random_violations(file))
@@ -599,6 +619,8 @@ def analyze(root: Path) -> list[quality.Violation]:
         out.extend(god_file_violations(file))
         out.extend(entity_boundary_violations(file, entities))
         out.extend(strict_violations(file))
+    for file in scan_tests(root):
+        out.extend(_null_violations(file))
     out.extend(test_violations(root, main_files))
     units = [solid.Unit(file.relative, file.text, file.imports) for file in main_files]
     out.extend(solid.analyze(units, "java"))

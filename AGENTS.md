@@ -83,12 +83,19 @@ gate sigue igual y el JSON conserva el hallazgo original en `ignored` con su
 
 El baseline externo es estático por defecto y lo deja dicho: `checks` incluye
 `verificacion: omitida`. Con `--verify` ejecuta los comandos que el proyecto
-declara —`pytest` en Python, `npm test` y `npm run build` en Node, `go test`,
-`cargo test` y `mvn test`— con timeout propio, sin shell, y reporta cada uno:
-`verificacion: ejecutada` y una entrada por comando con su estado. Un test rojo
-o un build roto bloquea como `comando-falla`; un comando ausente deja el
-proyecto en `incompleto` con el detalle en `unverified`. Las aserciones se
-detectan con el AST en Python: un `# assert later` no cuenta como evidencia.
+declara, con timeout propio y sin shell: `pytest` y `mypy` (si hay config) en
+Python; `tsc`, `npm test` y `npm run build` en Node; `go build` y
+`go test -race` en Go; `cargo build` y `cargo test` en Rust; `mvn test` y
+`./gradlew test` en Java. Reporta cada comando por separado
+(`verificacion: ejecutada`). Un test rojo o un build roto bloquea como
+`comando-falla`; un comando ausente deja el proyecto en `incompleto` con el
+detalle en `unverified`.
+
+Cero tests ejecutados también bloquea (`sin-tests-ejecutados`): `pytest` con
+exit 5 o `no tests ran`, una suite completa de `skipped`, y `go test` sin
+ningún `=== RUN`. Las aserciones se evalúan por caso: en Python, Java y Go cada
+test debe verificar algo por sí mismo, y un comentario, un string o un helper
+que nadie llama no cuentan como evidencia.
 
 Para proyectos externos usa `python tools/lint.py --project <ruta> --validate`
 (o pasa la carpeta directo). El baseline portable no ejecuta tests ni cobertura;
@@ -100,6 +107,9 @@ dentro, DTOs sin tipos del dominio, `@RestController`/`@Service`, inyección por
 constructor, mappers y tests unitarios. En Python, Go y TypeScript aplica el
 mismo analizador de capas, el dominio sin frameworks y tests con aserciones;
 TypeScript además exige JSDoc en exports.
+
+En TypeScript y React los alias de `tsconfig.json` (`paths`) se resuelven antes
+de validar capas: `@/view/render` y `../view/render` producen el mismo hallazgo.
 
 En todos los lenguajes, los puertos (`*Port`, `*UseCase`, `*Gateway`,
 `*Repository`, `*Service`, `*Controller`, `*View`, `*ViewModel`, `*Presenter`,
@@ -139,14 +149,21 @@ Además de los contratos, el baseline marca:
 - bloques de código comentado.
 - antipatrones de test: `@Disabled` sin motivo, `assertTrue(true)`,
   `Thread.sleep`, `.only`, `System.out`/`print`.
+- aserciones por caso: cada test verifica por sí mismo; comentarios y strings no
+  cuentan (Python, Java y Go por caso; el resto por archivo).
 - seguridad: `cripto-debil`, `tls-inseguro`, `deserializacion-insegura` y
   `shell-injection` (estas cuatro son **bloqueantes**).
 
 ## Lint en cada edición
 
 El plugin `.opencode/plugins/lint-on-edit.ts` corre `--fast` sobre el archivo que
-acabas de escribir y pega el reporte en el resultado de la herramienta. Si el
-reporte aparece, corrígelo antes de seguir; el commit volverá a verificar todo.
+acabas de escribir y pega el reporte en el resultado de la herramienta. Cubre
+Python, TypeScript, React, Go, Java y Rust. Si el reporte aparece, corrígelo
+antes de seguir; el commit volverá a verificar todo.
+
+El análisis estructural (capas, contratos, exigencia y reglas Java) corre también
+en el gate del monorepo, incluido `--fast`; una herramienta ausente ya no tapa un
+hallazgo real: si hay algo que corregir, el gate bloquea igual.
 
 ## Patrones y ADR
 

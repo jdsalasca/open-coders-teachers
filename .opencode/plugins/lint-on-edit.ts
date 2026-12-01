@@ -9,8 +9,9 @@ const FOLDERS = [
   "React-teacher",
   "go-teacher",
   "Java-teacher",
+  "Rust-teacher",
 ];
-const EXTS = [".py", ".ts", ".tsx", ".js", ".jsx", ".scss", ".go", ".java"];
+const EXTS = [".py", ".ts", ".tsx", ".js", ".jsx", ".scss", ".go", ".java", ".rs"];
 const MAX = 4000;
 
 /** Ruta relativa si el archivo pertenece a una carpeta con linter. */

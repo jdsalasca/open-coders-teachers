@@ -78,13 +78,22 @@ def panic_violations(units: list[Unit]) -> list[quality.Violation]:
     return out
 
 
+def _is_rust_test(unit: Unit) -> bool:
+    """True si el archivo o el modulo es codigo de test de Rust."""
+    relative = unit.relative.replace("\\", "/")
+    return "/tests/" in relative or relative.endswith("_test.rs")
+
+
 def unwrap_violations(units: list[Unit]) -> list[quality.Violation]:
-    """unwrap/expect en produccion."""
+    """unwrap/expect en produccion, no en tests."""
     out: list[quality.Violation] = []
     for unit in units:
-        if _is_composition(unit.relative):
+        if _is_composition(unit.relative) or _is_rust_test(unit):
             continue
+        test_at = unit.text.find("#[cfg(test)]")
         for match in UNWRAP_RE.finditer(unit.text):
+            if test_at >= 0 and match.start() > test_at:
+                break
             out.append(
                 _violation(
                     unit.relative,

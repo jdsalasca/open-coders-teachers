@@ -24,6 +24,7 @@ from lintlib import (
     ts_quality,
 )
 from lintlib.common import (
+    GO_RACE,
     NODE_EXTS,
     ROOT,
     TOOLS,
@@ -788,31 +789,111 @@ def _package_scripts(folder: Path) -> dict[str, str]:
     return {str(key): str(value) for key, value in scripts.items()}
 
 
+def _has_mypy_config(folder: Path) -> bool:
+    """True si el proyecto declara configuracion de mypy."""
+    for name in ("mypy.ini", ".mypy.ini"):
+        if (folder / name).is_file():
+            return True
+    pyproject = folder / "pyproject.toml"
+    if pyproject.is_file() and "[tool.mypy]" in pyproject.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        return True
+    setup = folder / "setup.cfg"
+    return setup.is_file() and "[mypy" in setup.read_text(encoding="utf-8", errors="replace")
+
+
+def _python_commands(folder: Path) -> list[NativeCommand]:
+    """Tests y, si el proyecto lo declara, chequeo de tipos."""
+    out = [NativeCommand("pytest", ("pytest", "-q"))]
+    if _has_mypy_config(folder):
+        out.insert(0, NativeCommand("mypy", ("mypy", ".")))
+    return out
+
+
+def _node_commands(folder: Path) -> list[NativeCommand]:
+    """Tipos, tests y build declarados en package.json."""
+    scripts = _package_scripts(folder)
+    out: list[NativeCommand] = []
+    if (folder / "node_modules" / ".bin" / "tsc").is_file():
+        out.append(NativeCommand("tsc", ("./node_modules/.bin/tsc", "--noEmit")))
+    if "test" in scripts:
+        out.append(NativeCommand("npm test", ("npm", "test", "--silent")))
+    if "build" in scripts:
+        out.append(NativeCommand("npm run build", ("npm", "run", "build", "--silent")))
+    return out
+
+
+def _go_commands(folder: Path) -> list[NativeCommand]:
+    """Build y tests con el detector de carreras del proyecto."""
+    del folder
+    return [
+        NativeCommand("go build", ("go", "build", "./...")),
+        NativeCommand("go test", ("go", "test", "-v", *GO_RACE, "./...")),
+    ]
+
+
+def _rust_commands(folder: Path) -> list[NativeCommand]:
+    """Build y tests del crate."""
+    del folder
+    return [
+        NativeCommand("cargo build", ("cargo", "build", "--quiet")),
+        NativeCommand("cargo test", ("cargo", "test", "--quiet")),
+    ]
+
+
+def _java_commands(folder: Path) -> list[NativeCommand]:
+    """Tests de Maven o Gradle segun el manifiesto."""
+    out: list[NativeCommand] = []
+    if (folder / "pom.xml").is_file():
+        out.append(NativeCommand("mvn test", ("mvn", "-q", "-B", "test")))
+    if (folder / "gradlew").is_file():
+        out.append(NativeCommand("gradlew test", ("./gradlew", "test", "-q")))
+    return out
+
+
+NATIVE_COMMANDS = {
+    "python": _python_commands,
+    "node": _node_commands,
+    "go": _go_commands,
+    "rust": _rust_commands,
+    "java": _java_commands,
+}
+
+
 def _native_commands(project: Project) -> list[NativeCommand]:
-    """Comandos que el proyecto declara para tests, build o tipos."""
-    folder = project.folder
-    if project.kind == "python":
-        return [NativeCommand("pytest", ("pytest", "-q"))]
-    if project.kind == "node":
-        scripts = _package_scripts(folder)
-        out: list[NativeCommand] = []
-        if "test" in scripts:
-            out.append(NativeCommand("npm test", ("npm", "test", "--silent")))
-        if "build" in scripts:
-            out.append(NativeCommand("npm run build", ("npm", "run", "build", "--silent")))
-        return out
-    if project.kind == "go":
-        return [NativeCommand("go test", ("go", "test", "./..."))]
-    if project.kind == "rust":
-        return [NativeCommand("cargo test", ("cargo", "test", "--quiet"))]
-    if project.kind == "java" and (folder / "pom.xml").is_file():
-        return [NativeCommand("mvn test", ("mvn", "-q", "-B", "test"))]
-    return []
+    """Comandos que el proyecto declara para tipos, build y tests."""
+    builder = NATIVE_COMMANDS.get(project.kind)
+    return builder(project.folder) if builder else []
+
+
+def _zero_tests(label: str, output: str, code: int) -> str:
+    """Motivo si el runner no ejecuto ningun caso; vacio si ejecuto."""
+    if label == "pytest":
+        if code == 5 or "no tests ran" in output:
+            return "no recolecto tests"
+        passed = re.search(r"(\d+) passed", output)
+        skipped = re.search(r"(\d+) skipped", output)
+        if skipped and (passed is None or int(passed.group(1)) == 0):
+            return "todos los tests se omitieron"
+        return ""
+    if label == "go test":
+        runs = len(re.findall(r"(?m)^=== RUN\s", output))
+        if runs == 0:
+            return "no ejecuto tests"
+        skips = len(re.findall(r"(?m)^--- SKIP", output))
+        if skips == runs:
+            return "todos los tests se omitieron"
+    return ""
 
 
 def _run_native(command: NativeCommand, folder: Path) -> tuple[int | None, str]:
     """Ejecuta un comando declarado por el proyecto, sin shell."""
-    exe = shutil.which(command.argv[0])
+    if "/" in command.argv[0] or "\\" in command.argv[0]:
+        local = folder / command.argv[0]
+        exe = str(local) if local.exists() else None
+    else:
+        exe = shutil.which(command.argv[0])
     if exe is None:
         return None, f"[X] falta '{command.argv[0]}'"
     env = {**os.environ}
@@ -863,8 +944,24 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
             unverified.append(f"{command_name}: herramienta ausente")
             status = max(status, 2)
             continue
-        # pytest devuelve 5 cuando no recolecta tests: lo reporta sin-tests.
-        if code == 0 or (command.label == "pytest" and code == 5):
+        zero = _zero_tests(command.label, output, code)
+        if zero:
+            checks.append(quality.Check(command_name, "hallazgos", zero))
+            violations.append(
+                quality.Violation(
+                    prefix or ".",
+                    1,
+                    1,
+                    "tests",
+                    "sin-tests-ejecutados",
+                    f"{command.label}: {zero}",
+                    "verify",
+                    False,
+                )
+            )
+            status = 1
+            continue
+        if code == 0:
             checks.append(quality.Check(command_name, "ok", ""))
             continue
         detail = _last_line(output)
