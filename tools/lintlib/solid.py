@@ -28,7 +28,9 @@ LSP_PATTERNS: dict[str, re.Pattern[str]] = {
     "java": re.compile(r"throw\s+new\s+UnsupportedOperationException"),
     "go": re.compile(r"panic\(\s*\"(?:not implemented|TODO|unimplemented)", re.IGNORECASE),
     "python": re.compile(r"raise\s+NotImplementedError"),
-    "typescript": re.compile(r"throw\s+new\s+Error\(\s*['\"](?:not implemented|todo)", re.IGNORECASE),
+    "typescript": re.compile(
+        r"throw\s+new\s+Error\(\s*['\"](?:not implemented|todo)", re.IGNORECASE
+    ),
     "rust": re.compile(r"\b(?:unimplemented|todo)!\("),
 }
 
@@ -43,17 +45,78 @@ UTIL_PACKAGES = {"util", "utils", "helpers", "helper", "common", "commons", "sha
 STDLIB_ROOTS = {
     "java": {"java", "javax", "jakarta", "jdk", "sun"},
     "go": {
-        "context", "fmt", "os", "io", "time", "errors", "strings", "strconv", "sync",
-        "net", "encoding", "sort", "math", "bytes", "bufio", "log", "regexp",
-        "testing", "reflect", "path", "crypto", "database", "embed", "flag", "hash",
-        "html", "index", "mime", "plugin", "runtime", "text", "unicode", "unsafe",
-        "cmp", "slices", "maps", "container", "archive", "compress", "image", "debug",
+        "context",
+        "fmt",
+        "os",
+        "io",
+        "time",
+        "errors",
+        "strings",
+        "strconv",
+        "sync",
+        "net",
+        "encoding",
+        "sort",
+        "math",
+        "bytes",
+        "bufio",
+        "log",
+        "regexp",
+        "testing",
+        "reflect",
+        "path",
+        "crypto",
+        "database",
+        "embed",
+        "flag",
+        "hash",
+        "html",
+        "index",
+        "mime",
+        "plugin",
+        "runtime",
+        "text",
+        "unicode",
+        "unsafe",
+        "cmp",
+        "slices",
+        "maps",
+        "container",
+        "archive",
+        "compress",
+        "image",
+        "debug",
     },
     "python": {
-        "os", "sys", "re", "json", "typing", "datetime", "pathlib", "collections",
-        "itertools", "functools", "dataclasses", "enum", "abc", "math", "time",
-        "uuid", "logging", "subprocess", "shutil", "tempfile", "unittest", "pytest",
-        "contextlib", "io", "csv", "hashlib", "random", "threading", "asyncio",
+        "os",
+        "sys",
+        "re",
+        "json",
+        "typing",
+        "datetime",
+        "pathlib",
+        "collections",
+        "itertools",
+        "functools",
+        "dataclasses",
+        "enum",
+        "abc",
+        "math",
+        "time",
+        "uuid",
+        "logging",
+        "subprocess",
+        "shutil",
+        "tempfile",
+        "unittest",
+        "pytest",
+        "contextlib",
+        "io",
+        "csv",
+        "hashlib",
+        "random",
+        "threading",
+        "asyncio",
     },
     "typescript": {"node", "react", "react-dom", "next", "vitest", "jest"},
     "rust": {"std", "core", "alloc"},
@@ -76,10 +139,15 @@ def _line(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
 
-def _violation(
-    relative: str, line: int, category: str, rule: str, message: str
-) -> quality.Violation:
-    return quality.Violation(relative, line, 1, category, rule, message, "solid", False)
+TODO_PENDING = quality.Rule("calidad", "todo-pendiente")
+LSP_NOT_IMPLEMENTED = quality.Rule("calidad", "lsp-no-implementado")
+SRP_DEPENDENCIES = quality.Rule("srp", "srp-dependencias")
+DOMAIN_UTIL = quality.Rule("capas", "dominio-util")
+LAYER_CYCLE = quality.Rule("capas", "capa-ciclo")
+
+
+def _violation(relative: str, line: int, rule: quality.Rule, message: str) -> quality.Violation:
+    return quality.Violation(relative, line, 1, rule.category, rule.name, message, "solid", False)
 
 
 def _is_domain(relative: str) -> bool:
@@ -115,7 +183,7 @@ def todo_violations(units: list[Unit]) -> list[quality.Violation]:
         for match in TODO_RE.finditer(unit.text):
             line = _line(unit.text, match.start())
             message = f"marca {match.group(1)} pendiente; resuelvela o registrala fuera del codigo"
-            out.append(_violation(unit.relative, line, "calidad", "todo-pendiente", message))
+            out.append(_violation(unit.relative, line, TODO_PENDING, message))
     return out
 
 
@@ -146,7 +214,7 @@ def lsp_violations(units: list[Unit], language: str) -> list[quality.Violation]:
                 continue
             line = _line(unit.text, match.start())
             message = "la implementacion no cumple el contrato; resuelvelo o separa la interfaz"
-            out.append(_violation(unit.relative, line, "calidad", "lsp-no-implementado", message))
+            out.append(_violation(unit.relative, line, LSP_NOT_IMPLEMENTED, message))
     return out
 
 
@@ -162,34 +230,34 @@ def _count_dependencies(parameters: str) -> list[str]:
 
 def _params_java(text: str) -> list[tuple[str, int]]:
     """Parametros de constructores Java con su linea."""
-    out: list[tuple[str, int]] = []
-    for match in re.finditer(r"public\s+[A-Z]\w*\s*\(([^)]*)\)", text):
-        out.append((match.group(1), _line(text, match.start())))
-    return out
+    return [
+        (match.group(1), _line(text, match.start()))
+        for match in re.finditer(r"public\s+[A-Z]\w*\s*\(([^)]*)\)", text)
+    ]
 
 
 def _params_go(text: str) -> list[tuple[str, int]]:
     """Parametros de constructores Go (func New...)."""
-    out: list[tuple[str, int]] = []
-    for match in re.finditer(r"func\s+New\w*\(([^)]*)\)", text):
-        out.append((match.group(1), _line(text, match.start())))
-    return out
+    return [
+        (match.group(1), _line(text, match.start()))
+        for match in re.finditer(r"func\s+New\w*\(([^)]*)\)", text)
+    ]
 
 
 def _params_python(text: str) -> list[tuple[str, int]]:
     """Parametros de __init__ en Python, con sus anotaciones."""
-    out: list[tuple[str, int]] = []
-    for match in re.finditer(r"def\s+__init__\s*\((.*?)\)\s*(?:->[^:]+)?:", text, re.DOTALL):
-        out.append((match.group(1), _line(text, match.start())))
-    return out
+    return [
+        (match.group(1), _line(text, match.start()))
+        for match in re.finditer(r"def\s+__init__\s*\((.*?)\)\s*(?:->[^:]+)?:", text, re.DOTALL)
+    ]
 
 
 def _params_typescript(text: str) -> list[tuple[str, int]]:
     """Parametros de constructor en TypeScript."""
-    out: list[tuple[str, int]] = []
-    for match in re.finditer(r"constructor\s*\(([^)]*)\)", text):
-        out.append((match.group(1), _line(text, match.start())))
-    return out
+    return [
+        (match.group(1), _line(text, match.start()))
+        for match in re.finditer(r"constructor\s*\(([^)]*)\)", text)
+    ]
 
 
 PARAM_BUILDERS = {
@@ -216,7 +284,7 @@ def srp_violations(units: list[Unit], language: str) -> list[quality.Violation]:
                 f"{len(dependencies)} dependencias inyectadas ({names}...); "
                 "la clase probablemente tenga mas de una responsabilidad"
             )
-            out.append(_violation(unit.relative, line, "srp", "srp-dependencias", message))
+            out.append(_violation(unit.relative, line, SRP_DEPENDENCIES, message))
     return out
 
 
@@ -238,16 +306,14 @@ def util_violations(units: list[Unit], language: str) -> list[quality.Violation]
                 f"el dominio importa {imported}; las utilidades transversales "
                 "arrastran dependencias que el dominio no debe conocer"
             )
-            out.append(_violation(unit.relative, line, "capas", "dominio-util", message))
+            out.append(_violation(unit.relative, line, DOMAIN_UTIL, message))
     return out
 
 
-def cycle_violations(units: list[Unit], language: str) -> list[quality.Violation]:
-    """Dos paquetes que se importan mutuamente.
-
-    Detecta el ciclo mutuo (A->B y B->A), que es el caso frecuente y el que
-    rompe la direccion de capas sin que ninguna herramienta lo vea.
-    """
+def _import_graph(
+    units: list[Unit], language: str
+) -> tuple[dict[str, set[str]], dict[str, tuple[str, int]]]:
+    """Aristas entre paquetes y el primer origen de cada arista."""
     stdlib = STDLIB_ROOTS.get(language, set())
     edges: dict[str, set[str]] = {}
     origin: dict[str, tuple[str, int]] = {}
@@ -262,23 +328,40 @@ def cycle_violations(units: list[Unit], language: str) -> list[quality.Violation
                 continue
             edges.setdefault(source, set()).add(target)
             origin.setdefault(f"{source}->{target}", (unit.relative, line))
+    return edges, origin
 
-    out: list[quality.Violation] = []
+
+def _mutual_pairs(edges: dict[str, set[str]]) -> list[tuple[str, str]]:
+    """Pares de paquetes que se importan en ambos sentidos, sin repetir."""
     seen: set[tuple[str, str]] = set()
+    pairs: list[tuple[str, str]] = []
     for source, targets in edges.items():
         for target in targets:
             if source not in edges.get(target, set()):
                 continue
-            pair = tuple(sorted((source, target)))
+            pair: tuple[str, str] = (min(source, target), max(source, target))
             if pair in seen:
                 continue
             seen.add(pair)
-            relative, line = origin.get(f"{source}->{target}", (".", 1))
-            message = (
-                f"{source} y {target} se importan mutuamente; rompe el ciclo "
-                "con una interfaz en la capa de menor nivel"
-            )
-            out.append(_violation(relative, line, "capas", "capa-ciclo", message))
+            pairs.append((source, target))
+    return pairs
+
+
+def cycle_violations(units: list[Unit], language: str) -> list[quality.Violation]:
+    """Dos paquetes que se importan mutuamente.
+
+    Detecta el ciclo mutuo (A->B y B->A), que es el caso frecuente y el que
+    rompe la direccion de capas sin que ninguna herramienta lo vea.
+    """
+    edges, origin = _import_graph(units, language)
+    out: list[quality.Violation] = []
+    for source, target in _mutual_pairs(edges):
+        relative, line = origin.get(f"{source}->{target}", (".", 1))
+        message = (
+            f"{source} y {target} se importan mutuamente; rompe el ciclo "
+            "con una interfaz en la capa de menor nivel"
+        )
+        out.append(_violation(relative, line, LAYER_CYCLE, message))
     return out
 
 

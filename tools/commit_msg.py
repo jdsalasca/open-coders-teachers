@@ -52,49 +52,53 @@ def _clean(raw: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _summary_problems(kind: str, summary: str) -> list[str]:
+    """Tipo permitido y forma del resumen de la primera linea."""
+    problems: list[str] = []
+    if kind not in TYPES:
+        problems.append(f"tipo '{kind}' no permitido; usa uno de: {', '.join(TYPES)}")
+    if summary[:1].isupper():
+        problems.append("el resumen debe empezar en minuscula")
+    if summary.endswith("."):
+        problems.append("el resumen no lleva punto final")
+    if not MIN_SUMMARY <= len(summary) <= MAX_SUMMARY:
+        problems.append(
+            f"el resumen debe tener entre {MIN_SUMMARY} y {MAX_SUMMARY} caracteres "
+            f"(tiene {len(summary)})"
+        )
+    if re.search(r"\bwip\b", summary, re.IGNORECASE):
+        problems.append("'WIP' no va en el mensaje; usa un commit que compile")
+    return problems
+
+
+def _header_problems(header: str) -> list[str]:
+    """Valida la primera linea: 'tipo(scope): resumen' o 'tipo: resumen'."""
+    match = HEADER.match(header)
+    if not match:
+        return ["la primera linea debe ser 'tipo(scope): resumen' o 'tipo: resumen'"]
+    return _summary_problems(match.group("type"), match.group("summary").strip())
+
+
+def _body_problems(body: str) -> list[str]:
+    """El cuerpo, si existe, explica el porque."""
+    if body and len(body) < MIN_BODY:
+        return [f"si hay cuerpo, explica el porque (minimo {MIN_BODY} caracteres)"]
+    return []
+
+
 def validate(raw: str) -> list[str]:
     """Devuelve la lista de problemas; vacia si el mensaje es valido."""
     message = _clean(raw)
     if not message:
         return ["el mensaje esta vacio"]
 
-    problems: list[str] = []
     header, _, body = message.partition("\n\n")
-    header = header.splitlines()[0].strip()
-    match = HEADER.match(header)
-
-    if not match:
-        problems.append(
-            "la primera linea debe ser 'tipo(scope): resumen' o 'tipo: resumen'"
-        )
-    else:
-        kind = match.group("type")
-        summary = match.group("summary").strip()
-        if kind not in TYPES:
-            problems.append(f"tipo '{kind}' no permitido; usa uno de: {', '.join(TYPES)}")
-        if summary[:1].isupper():
-            problems.append("el resumen debe empezar en minuscula")
-        if summary.endswith("."):
-            problems.append("el resumen no lleva punto final")
-        if not MIN_SUMMARY <= len(summary) <= MAX_SUMMARY:
-            problems.append(
-                f"el resumen debe tener entre {MIN_SUMMARY} y {MAX_SUMMARY} caracteres "
-                f"(tiene {len(summary)})"
-            )
-        if re.search(r"\bwip\b", summary, re.IGNORECASE):
-            problems.append("'WIP' no va en el mensaje; usa un commit que compile")
-
-    body = body.strip()
-    if body and len(body) < MIN_BODY:
-        problems.append(
-            f"si hay cuerpo, explica el porque (minimo {MIN_BODY} caracteres)"
-        )
-
+    problems = _header_problems(header.splitlines()[0].strip())
+    problems.extend(_body_problems(body.strip()))
     if MODEL_ATTRIBUTION.search(message):
         problems.append(
             "no atribuyas el cambio a un modelo o asistente (Co-authored-by / Signed-off-by)"
         )
-
     return problems
 
 

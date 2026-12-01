@@ -65,6 +65,8 @@ extensión, y ejecuta lo que corresponda:
 | `python tools/lint.py <ruta> --validate --fix` | arregla lo determinista y reporta lo que queda |
 | `python tools/lint.py --base develop --validate` | solo el diff de la rama contra `develop` |
 | `python tools/lint.py --project <ruta> --base develop --validate` | diff de un proyecto externo |
+| `python tools/lint.py --project <ruta> --validate --verify` | además ejecuta tests y build declarados |
+| `python tools/lint.py --project <ruta> --validate --ignore <regla>:<motivo>` | destraba una regla y registra el motivo |
 | `python tools/lint.py --mutation` | mutation testing (Stryker TS/React, PIT Java) |
 | `python tools/lint.py --unsafe` | con `--fix`: arreglos que cambian comportamiento |
 | `python tools/lint.py React-teacher` | una carpeta |

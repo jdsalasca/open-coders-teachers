@@ -37,10 +37,20 @@ def _line(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
 
-def _violation(
-    relative: str, line: int, category: str, rule: str, message: str
-) -> quality.Violation:
-    return quality.Violation(relative, line, 1, category, rule, message, "nullsafety", False)
+GO_PANIC = quality.Rule("calidad", "go-panic")
+RUST_UNWRAP = quality.Rule("calidad", "rust-unwrap")
+TS_NON_NULL = quality.Rule("calidad", "ts-non-null-assertion")
+TS_ANY = quality.Rule("calidad", "ts-any")
+PY_NONE = quality.Rule("nombres", "python-none-comparison")
+GO_SLEEP = quality.Rule("calidad", "go-sleep-produccion")
+GO_EXEC_SHELL = quality.Rule("seguridad", "go-exec-shell")
+GO_FLOAT_MONEY = quality.Rule("calidad", "go-float-dinero")
+
+
+def _violation(relative: str, line: int, rule: quality.Rule, message: str) -> quality.Violation:
+    return quality.Violation(
+        relative, line, 1, rule.category, rule.name, message, "nullsafety", False
+    )
 
 
 def _is_composition(relative: str) -> bool:
@@ -50,7 +60,7 @@ def _is_composition(relative: str) -> bool:
 
 
 def panic_violations(units: list[Unit]) -> list[quality.Violation]:
-    """panic fuera del composition root."""
+    """Panic fuera del composition root."""
     out: list[quality.Violation] = []
     for unit in units:
         if _is_composition(unit.relative):
@@ -60,8 +70,7 @@ def panic_violations(units: list[Unit]) -> list[quality.Violation]:
                 _violation(
                     unit.relative,
                     _line(unit.text, match.start()),
-                    "calidad",
-                    "go-panic",
+                    GO_PANIC,
                     "panic en codigo de libreria; devuelve un error y deja que el borde decida",
                 )
             )
@@ -80,8 +89,7 @@ def unwrap_violations(units: list[Unit]) -> list[quality.Violation]:
                 _violation(
                     unit.relative,
                     _line(unit.text, match.start()),
-                    "calidad",
-                    "rust-unwrap",
+                    RUST_UNWRAP,
                     "unwrap/expect propaga un panic; propaga el error con ? o manejalo",
                 )
             )
@@ -101,8 +109,7 @@ def typescript_violations(units: list[Unit]) -> list[quality.Violation]:
                 _violation(
                     unit.relative,
                     _line(unit.text, bang.start()),
-                    "calidad",
-                    "ts-non-null-assertion",
+                    TS_NON_NULL,
                     "el '!' apaga strictNullChecks; valida el nulo o usa un tipo que lo contemple",
                 )
             )
@@ -111,8 +118,7 @@ def typescript_violations(units: list[Unit]) -> list[quality.Violation]:
                 _violation(
                     unit.relative,
                     _line(unit.text, match.start()),
-                    "calidad",
-                    "ts-any",
+                    TS_ANY,
                     "'any' desactiva el tipado; usa el tipo real o 'unknown' y estrecha",
                 )
             )
@@ -129,8 +135,7 @@ def python_violations(units: list[Unit]) -> list[quality.Violation]:
                 _violation(
                     unit.relative,
                     _line(unit.text, match.start()),
-                    "nombres",
-                    "python-none-comparison",
+                    PY_NONE,
                     "compara con 'is None' / 'is not None'; None es un singleton",
                 )
             )
@@ -146,23 +151,35 @@ def go_security_violations(units: list[Unit]) -> list[quality.Violation]:
             continue
         sleep = GO_SLEEP_RE.search(unit.text)
         if sleep:
-            out.append(_violation(
-                unit.relative, _line(unit.text, sleep.start()), "calidad",
-                "go-sleep-produccion",
-                "time.Sleep bloquea la goroutine; usa un ticker, un timer o el contexto"))
+            out.append(
+                _violation(
+                    unit.relative,
+                    _line(unit.text, sleep.start()),
+                    GO_SLEEP,
+                    "time.Sleep bloquea la goroutine; usa un ticker, un timer o el contexto",
+                )
+            )
         shell = GO_EXEC_SHELL_RE.search(unit.text)
         if shell:
-            out.append(_violation(
-                unit.relative, _line(unit.text, shell.start()), "seguridad",
-                "go-exec-shell",
-                "exec.Command con sh -c permite inyeccion de comandos; pasa los argumentos"))
+            out.append(
+                _violation(
+                    unit.relative,
+                    _line(unit.text, shell.start()),
+                    GO_EXEC_SHELL,
+                    "exec.Command con sh -c permite inyeccion de comandos; pasa los argumentos",
+                )
+            )
         if MONEY_NAME_RE.search(unit.relative) or MONEY_NAME_RE.search(unit.text):
             money = GO_FLOAT_RE.search(unit.text)
             if money:
-                out.append(_violation(
-                    unit.relative, _line(unit.text, money.start()), "calidad",
-                    "go-float-dinero",
-                    "float para dinero acumula error; usa enteros en la unidad minima"))
+                out.append(
+                    _violation(
+                        unit.relative,
+                        _line(unit.text, money.start()),
+                        GO_FLOAT_MONEY,
+                        "float para dinero acumula error; usa enteros en la unidad minima",
+                    )
+                )
     return out
 
 

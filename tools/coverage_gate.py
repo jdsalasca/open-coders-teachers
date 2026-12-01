@@ -137,6 +137,10 @@ def main() -> int:
             if rate < minimum:
                 print(f"  [X] {language}: {name} {rate:.1f}% < {minimum}%")
                 status = 1
+        if checked == 0:
+            print(f"  [X] {language}: reporte sin archivos; no se puede aprobar la cobertura")
+            status = max(status, 1)
+            continue
         print(f"  ok: {language} ({checked} archivo(s), minimo {THRESHOLDS[language]}%)")
     return status
 

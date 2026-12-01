@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -19,13 +20,16 @@ from lintlib import (
     abstractions,
     architecture,
     common,
+    contracts,
     java_quality,
-    portable_quality,
     nullsafety,
+    portable_quality,
     quality,
-    tickets,
+    refcheck,
     solid,
+    strictness,
     test_quality,
+    tickets,
     ts_quality,
 )
 
@@ -756,11 +760,13 @@ def test_render_agrupa_por_archivo() -> None:
 def test_render_json_estructurado() -> None:
     """El JSON incluye total, resumen y cada violacion."""
     violations = [quality.Violation("a/b.ts", 2, 1, "calidad", "r1", "mensaje", "tool", False)]
-    data = json.loads(quality.render_json(violations))
+    data = json.loads(quality.render_json(quality.Report(violations, 1)))
 
     check(data["total"] == 1, str(data))
     check(data["summary"] == {"calidad": 1}, str(data))
     check(data["violations"][0]["path"] == "a/b.ts", str(data))
+    check(data["ok"] is False and data["verdict"] == "bloqueado", str(data))
+    check(data["exit_code"] == 1, str(data))
 
 
 def test_parsea_ls_lint() -> None:
@@ -1202,13 +1208,13 @@ def test_solid_go_detecta_lsp_y_srp() -> None:
     units = [
         solid.Unit(
             "internal/domain/order.go",
-            'package domain\n// TODO: revisar\n'
+            "package domain\n// TODO: revisar\n"
             'func (o Order) Refund() { panic("not implemented") }',
             (("example/internal/util", 3),),
         ),
         solid.Unit(
             "internal/application/service.go",
-            'package application\nfunc NewService(a AService, b BService, c CService, '
+            "package application\nfunc NewService(a AService, b BService, c CService, "
             "d DService, e EService) *Service { return nil }",
             (),
         ),
@@ -1256,13 +1262,21 @@ def test_commit_msg_valida() -> None:
     """Formato convencional, sin atribuir el cambio a un modelo."""
     import commit_msg
 
-    check(commit_msg.validate("feat(api): agrega timeout al cliente") == [], "un mensaje valido no reporta")
+    check(
+        commit_msg.validate("feat(api): agrega timeout al cliente") == [],
+        "un mensaje valido no reporta",
+    )
     check(commit_msg.validate("agrega timeout") != [], "sin tipo debe fallar")
     check(commit_msg.validate("feat: Agrega algo") != [], "el resumen va en minuscula")
     check(commit_msg.validate("feat: agrega algo con punto.") != [], "sin punto final")
     check(commit_msg.validate("wip: probando") != [], "wip no va")
-    attributed = commit_msg.validate("feat: agrega algo\n\nCo-authored-by: Codex <codex@openai.com>")
-    check(any("modelo o asistente" in problem for problem in attributed), "atribuir a un modelo debe fallar")
+    attributed = commit_msg.validate(
+        "feat: agrega algo\n\nCo-authored-by: Codex <codex@openai.com>"
+    )
+    check(
+        any("modelo o asistente" in problem for problem in attributed),
+        "atribuir a un modelo debe fallar",
+    )
 
 
 def test_seguridad_java_y_go() -> None:
@@ -1278,19 +1292,26 @@ def test_seguridad_java_y_go() -> None:
         "com.acme",
         (),
         (),
-        'class Repo {\n'
+        "class Repo {\n"
         '  private static final String PASSWORD = "super-secreto-123";\n'
         '  String q(String id) { return "SELECT * FROM t WHERE id = " + id; }\n'
-        '  void f() { try { g(); } catch (Exception e) { h(); } finally { throw new RuntimeException(); } }\n'
+        "  void f() { try { g(); } catch (Exception e) { h(); } "
+        "finally { throw new RuntimeException(); } }\n"
         "}",
     )
     rules = {v.rule for v in java_quality.strict_violations(java)}
     for rule in ("sql-concatenacion", "secreto-hardcodeado", "throw-en-finally"):
         check(rule in rules, f"no detecto {rule}: {sorted(rules)}")
 
-    go = nullsafety.go_security_violations([
-        Unit("internal/payment/charge.go", 'func Charge(amount float64) { time.Sleep(time.Second) }', ()),
-    ])
+    go = nullsafety.go_security_violations(
+        [
+            Unit(
+                "internal/payment/charge.go",
+                "func Charge(amount float64) { time.Sleep(time.Second) }",
+                (),
+            ),
+        ]
+    )
     go_rules = {v.rule for v in go}
     check("go-sleep-produccion" in go_rules, f"no detecto sleep: {sorted(go_rules)}")
     check("go-float-dinero" in go_rules, f"no detecto float: {sorted(go_rules)}")
@@ -1300,18 +1321,794 @@ def test_clave_en_comentario() -> None:
     """La clave de seguimiento va en la rama o el PR, no en un comentario."""
     from lintlib.solid import Unit
 
-    unit = Unit("app/x.py", "# ABC-123: ajusta el calculo\nX = 1  # UTF-8\n", ())
+    key = "ABC" + "-123"
+    unit = Unit("app/x.py", f"# {key}: ajusta el calculo\nX = 1  # UTF-8\n", ())
     found = tickets.violations([unit], "python")
     check(len(found) == 1, f"esperaba 1, obtuve {len(found)}")
     check(found[0].rule == "clave-en-comentario", found[0].rule)
 
     # Una clave dentro de un string no es un comentario.
-    literal = Unit("app/y.py", 'X = "ABC-123"\n', ())
+    literal = Unit("app/y.py", f'X = "{key}"\n', ())
     check(not tickets.violations([literal], "python"), "no reporta strings")
 
     # Las siglas tecnicas no son claves.
     technical = Unit("app/z.py", "# UTF-8 y SHA-256\n", ())
     check(not tickets.violations([technical], "python"), "no reporta siglas tecnicas")
+
+
+def test_contracts_roundtrip() -> None:
+    """Serializar y volver a parsear el mismo valor se reporta en los cinco lenguajes."""
+    cases = {
+        "java": (
+            "src/A.java",
+            "class A { Object x(Json j, Object c) { "
+            "return j.toObject(j.toJsonString(c), Object.class); } }",
+        ),
+        "python": ("app/a.py", "def f(x):\n    return json.loads(json.dumps(x))\n"),
+        "typescript": ("src/a.ts", "const x = JSON.parse(JSON.stringify(y));\n"),
+        "go": ("main.go", "package main\nfunc f() { _ = json.Unmarshal(json.Marshal(x)) }\n"),
+        "rust": (
+            "src/main.rs",
+            "fn f() { let _ = serde_json::from_str(&serde_json::to_string(&x)); }\n",
+        ),
+    }
+    for language, (relative, text) in cases.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            found = contracts.analyze(root, language)
+            rules = {violation.rule for violation in found}
+            check("roundtrip-serializacion" in rules, f"{language}: {rules}")
+
+
+def test_contracts_construccion_inconsistente() -> None:
+    """El builder que omite un campo leido por el proyecto se reporta."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/Form.java").write_text(
+            'class Form { Model m() { return Model.builder().name("x").build(); } }\n',
+            encoding="utf-8",
+        )
+        (root / "src/Message.java").write_text(
+            'class Message { Model m() { return Model.builder().name("x")'
+            ".candidateSites(sites).build(); } }\n",
+            encoding="utf-8",
+        )
+        (root / "src/Reader.java").write_text(
+            "class Reader { int n(Model m) { return m.getCandidateSites().size(); } }\n",
+            encoding="utf-8",
+        )
+        found = contracts.analyze(root, "java")
+        rules = [violation.rule for violation in found]
+        check(rules.count("construccion-inconsistente") == 1, f"esperaba 1, obtuve {rules}")
+
+
+def test_contracts_construccion_completa() -> None:
+    """Dos builders con los mismos campos no generan hallazgos."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        builder = (
+            'class {} {{ Model m() {{ return Model.builder().name("x").size(1).build(); }} }}\n'
+        )
+        (root / "src/A.java").write_text(builder.format("A"), encoding="utf-8")
+        (root / "src/B.java").write_text(builder.format("B"), encoding="utf-8")
+        found = contracts.analyze(root, "java")
+        check(not found, f"no esperaba hallazgos: {found}")
+
+
+def test_contracts_enum_sin_cobertura() -> None:
+    """Un valor de enum que ningun test menciona se reporta."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/Action.java").write_text(
+            "public enum Action { CREATE, UPDATE, CLONE }\n", encoding="utf-8"
+        )
+        (root / "src/ActionTest.java").write_text(
+            "class ActionTest { Action a = Action.CREATE; }\n", encoding="utf-8"
+        )
+        found = contracts.analyze(root, "java")
+        missing = [
+            violation.message for violation in found if violation.rule == "enum-sin-cobertura"
+        ]
+        check(
+            len(missing) == 1 and "UPDATE, CLONE" in missing[0],
+            f"esperaba UPDATE y CLONE, obtuve {missing}",
+        )
+
+
+def test_contracts_coleccion_mutable() -> None:
+    """Un @Value con una lista sin copia se reporta; con copyOf no."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/Ctx.java").write_text(
+            "@Value\npublic class Ctx {\n  private final List<String> sites;\n}\n",
+            encoding="utf-8",
+        )
+        found = contracts.analyze(root, "java")
+        check(any(v.rule == "coleccion-mutable" for v in found), f"no detecto: {found}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/Ctx.java").write_text(
+            "@Value\npublic class Ctx {\n  private final List<String> sites;\n"
+            "  public Ctx(List<String> sites) { this.sites = List.copyOf(sites); }\n}\n",
+            encoding="utf-8",
+        )
+        found = contracts.analyze(root, "java")
+        check(not found, f"no esperaba hallazgos: {found}")
+
+
+def test_contracts_interfaz_funcional() -> None:
+    """Una interfaz funcional con otro metodo abstracto se reporta."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/Range.java").write_text(
+            "public interface Range extends BiFunction<String, Ctx, List<String>> {\n"
+            "  List<String> apply(Model model);\n}\n",
+            encoding="utf-8",
+        )
+        found = contracts.analyze(root, "java")
+        check(any(v.rule == "interfaz-funcional-rota" for v in found), f"no detecto: {found}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/Range.java").write_text(
+            "public interface Range extends BiFunction<String, Ctx, List<String>> {\n"
+            "  default List<String> apply(Model model) { return List.of(); }\n}\n",
+            encoding="utf-8",
+        )
+        found = contracts.analyze(root, "java")
+        check(not found, f"no esperaba hallazgos: {found}")
+
+
+def test_contracts_construccion_en_otros_lenguajes() -> None:
+    """TS y Python reportan el objeto al que le falta un campo leido."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/a.ts").write_text("const a: Ctx = { sites: [] };\n", encoding="utf-8")
+        (root / "src/b.ts").write_text(
+            "const b: Ctx = { sites: [], minimum: 1 };\n", encoding="utf-8"
+        )
+        (root / "src/c.ts").write_text("export const n = ctx.minimum;\n", encoding="utf-8")
+        found = contracts.analyze(root, "typescript")
+        check(any(v.rule == "construccion-inconsistente" for v in found), f"ts: {found}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "app").mkdir()
+        (root / "app/a.py").write_text("a = Ctx(sites=[])\n", encoding="utf-8")
+        (root / "app/b.py").write_text("b = Ctx(sites=[], minimum=1)\n", encoding="utf-8")
+        (root / "app/c.py").write_text("n = ctx.minimum\n", encoding="utf-8")
+        found = contracts.analyze(root, "python")
+        check(any(v.rule == "construccion-inconsistente" for v in found), f"py: {found}")
+
+
+def test_contracts_construccion_go_rust() -> None:
+    """Go y Rust reportan el literal al que le falta un campo leido."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "a.go").write_text(
+            "package main\nfunc a() { _ = Ctx{Sites: nil} }\n", encoding="utf-8"
+        )
+        (root / "b.go").write_text(
+            "package main\nfunc b() { _ = Ctx{Sites: nil, Minimum: 1} }\n", encoding="utf-8"
+        )
+        (root / "c.go").write_text(
+            "package main\nfunc c(ctx Ctx) int { return ctx.Minimum }\n", encoding="utf-8"
+        )
+        found = contracts.analyze(root, "go")
+        check(any(v.rule == "construccion-inconsistente" for v in found), f"go: {found}")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "a.rs").write_text("fn a() { let _ = Ctx { sites: vec![] }; }\n", encoding="utf-8")
+        (root / "b.rs").write_text(
+            "fn b() { let _ = Ctx { sites: vec![], minimum: 1 }; }\n", encoding="utf-8"
+        )
+        (root / "c.rs").write_text("fn c(ctx: Ctx) -> i32 { ctx.minimum }\n", encoding="utf-8")
+        found = contracts.analyze(root, "rust")
+        check(any(v.rule == "construccion-inconsistente" for v in found), f"rust: {found}")
+
+
+def test_contracts_enum_typescript() -> None:
+    """TypeScript reporta el valor de enum que ningun test menciona."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src/action.ts").write_text(
+            'export enum Action { CREATE = "create", UPDATE = "update" }\n', encoding="utf-8"
+        )
+        (root / "src/action.test.ts").write_text("const a = Action.CREATE;\n", encoding="utf-8")
+        found = contracts.analyze(root, "typescript")
+        missing = [v for v in found if v.rule == "enum-sin-cobertura"]
+        check(len(missing) == 1 and "UPDATE" in missing[0].message, f"ts: {missing}")
+
+
+def _strictness(root: Path, relative: str, text: str, language: str) -> list[quality.Violation]:
+    """Escribe un archivo temporal y corre las reglas de exigencia."""
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return strictness.analyze(root, language)
+
+
+def test_strictness_java() -> None:
+    """Las reglas de exigencia de Java reportan los patrones esperados."""
+    text = """class A {
+  static int counter;
+  double price;
+  void f() {
+    try { g(); } catch (RuntimeException e) { }
+    String x = "a".toLowerCase();
+    Object m = list.stream().collect(Collectors.toMap(k, v));
+    MessageDigest.getInstance("MD5");
+  }
+  // int commented = 1;
+  // if (commented > 0) { return; }
+  // System.out.println(commented);
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/main/java/app/A.java", text, "java")
+    rules = {violation.rule for violation in found}
+    expected = {
+        "dinero-en-float",
+        "case-sin-locale",
+        "tomap-sin-merge",
+        "estatico-mutable",
+        "cripto-debil",
+        "codigo-comentado",
+    }
+    check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
+
+
+def test_strictness_python() -> None:
+    """Python reporta except pass, global mutable e identidad con literal."""
+    text = """CACHE = []
+
+def run():
+    try:
+        work()
+    except Exception:
+        pass
+
+def same(a):
+    return a is 5
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "app/a.py", text, "python")
+    rules = {violation.rule for violation in found}
+    check(
+        {"estatico-mutable", "igualdad-identidad"} <= rules,
+        f"faltan reglas: {sorted(rules)}",
+    )
+
+
+def test_strictness_typescript() -> None:
+    """TypeScript reporta export let y catch vacio."""
+    text = """export let counter = 0;
+export function f(a: number, b: number) {
+  if (a == b) return;
+  try { g(); } catch {}
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/a.ts", text, "typescript")
+    rules = {violation.rule for violation in found}
+    check(
+        {"estatico-mutable", "catch-vacio"} <= rules,
+        f"faltan reglas: {sorted(rules)}",
+    )
+
+
+def test_strictness_go_rust() -> None:
+    """Go y Rust reportan el error descartado y el estado mutable."""
+    go_text = """package main
+var cache = map[string]int{}
+func f() {
+  if err != nil { }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "main.go", go_text, "go")
+    rules = {violation.rule for violation in found}
+    check({"catch-vacio", "estatico-mutable"} <= rules, f"go: {sorted(rules)}")
+    rust_text = """fn f(r: Result<(), ()>) {
+    match r {
+        Err(_) => {}
+    }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/main.rs", rust_text, "rust")
+    rules = {violation.rule for violation in found}
+    check("catch-vacio" in rules, f"rust: {sorted(rules)}")
+
+
+def test_strictness_tests() -> None:
+    """Los antipatrones de test se reportan en archivos de test."""
+    java_text = """class ATest {
+  @Disabled
+  void a() {
+    assertTrue(true);
+    System.out.println("x");
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/test/java/app/ATest.java", java_text, "java")
+    check(any(v.rule == "test-antipatron" for v in found), f"java test: {found}")
+    python_text = """import time
+
+def test_a():
+    time.sleep(1)
+    assert True
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "app/test_a.py", python_text, "python")
+    check(any(v.rule == "test-antipatron" for v in found), f"python test: {found}")
+
+
+def test_strictness_limpio() -> None:
+    """Un archivo limpio no genera hallazgos."""
+    text = """class B {
+  void f() {
+    try { g(); } catch (RuntimeException e) { log.error("boom", e); }
+    String x = "a".toLowerCase(Locale.ROOT);
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/main/java/app/B.java", text, "java")
+    check(not found, f"no esperaba hallazgos: {found}")
+
+
+def _git(repo: Path, *args: str) -> None:
+    """Git con identidad local y sin hooks, para repos de prueba."""
+    proc = run(["git", *args], cwd=repo)
+    check(proc.returncode == 0, f"git {args[0]} fallo: {proc.stderr}")
+
+
+def _init_repo(repo: Path) -> None:
+    """Repo temporal aislado de la configuracion global de git."""
+    _git(repo, "init", "-q")
+    hooks = repo / ".empty-hooks"
+    hooks.mkdir()
+    for key, value in (
+        ("user.email", "test@example.com"),
+        ("user.name", "test"),
+        ("core.hooksPath", str(hooks)),
+    ):
+        _git(repo, "config", key, value)
+
+
+def _commit_all(repo: Path, message: str) -> None:
+    """Agrega todo y commitea con el mensaje dado."""
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", message)
+
+
+def _cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Corre tools/lint.py como caja negra y devuelve el proceso completo."""
+    return subprocess.run(  # noqa: S603 - argv fijo de los tests
+        [sys.executable, str(Path(__file__).parent / "lint.py"), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, **(env or {})},
+    )
+
+
+def _proyecto_python(repo: Path) -> None:
+    """Proyecto Python minimo con un test, para los casos de caja negra."""
+    (repo / "pyproject.toml").write_text('[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8")
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text(
+        "def test_a():\n    assert True\n", encoding="utf-8"
+    )
+
+
+def _proyecto_limpio(repo: Path) -> None:
+    """Proyecto Python sin hallazgos estaticos: solo depende de ruff."""
+    (repo / "pyproject.toml").write_text('[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8")
+    (repo / "app.py").write_text(
+        '"""App."""\n\n\ndef value() -> int:\n    """Uno."""\n    return 1\n',
+        encoding="utf-8",
+    )
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text(
+        '"""Tests."""\n\nfrom app import value\n\n\ndef test_value() -> None:\n'
+        '    """Valor."""\n    assert value() == 1\n',
+        encoding="utf-8",
+    )
+
+
+def test_cli_base_analiza_el_commit() -> None:
+    """Un HEAD con F401 falla aunque la copia local este corregida."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_python(repo)
+        _commit_all(repo, "base")
+        (repo / "app.py").write_text("import os\nVALUE = 1\n", encoding="utf-8")
+        _commit_all(repo, "rompe el import")
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        proc = _cli("--project", str(repo), "--validate", "--base", "HEAD~1", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    check(payload["ok"] is False, str(payload)[:300])
+    check(payload["verdict"] == "bloqueado", str(payload)[:300])
+    rules = {violation["rule"] for violation in payload["violations"]}
+    check("F401" in rules, f"no analizo el commit: {sorted(rules)}")
+
+
+def test_cli_base_borrado_del_ultimo_test() -> None:
+    """Borrar el ultimo test falla aunque su nombre no mapee a un main."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_zzz.py").write_text(
+            "def test_a():\n    assert True\n", encoding="utf-8"
+        )
+        _commit_all(repo, "base")
+        _git(repo, "rm", "-q", "tests/test_zzz.py")
+        _git(repo, "commit", "-qm", "sin tests")
+
+        proc = _cli("--project", str(repo), "--validate", "--base", "HEAD~1", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    rules = {violation["rule"] for violation in payload["violations"]}
+    check("sin-tests" in rules, f"no detecto el borrado: {sorted(rules)}")
+
+
+def test_cli_base_borrado_rompe_import() -> None:
+    """Un borrado que deja un import apuntando a la nada falla."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_python(repo)
+        (repo / "pkg").mkdir()
+        (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "pkg" / "util.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (repo / "app.py").write_text("from pkg.util import VALUE\n", encoding="utf-8")
+        _commit_all(repo, "base")
+        _git(repo, "rm", "-q", "pkg/util.py")
+        _git(repo, "commit", "-qm", "borra util")
+
+        proc = _cli("--project", str(repo), "--validate", "--base", "HEAD~1", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    rotos = [violation for violation in payload["violations"] if violation["rule"] == "import-roto"]
+    check(len(rotos) == 1, f"esperaba un import roto: {payload['violations']}")
+    check(rotos[0]["path"] == "app.py" and rotos[0]["line"] == 1, str(rotos[0]))
+
+
+def test_cli_staged_analiza_el_indice() -> None:
+    """Un import staged falla aunque el working tree ya este corregido."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_python(repo)
+        _commit_all(repo, "base")
+        (repo / "app.py").write_text("import os\nVALUE = 1\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+        proc = _cli("--project", str(repo), "--validate", "--staged", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    rules = {violation["rule"] for violation in payload["violations"]}
+    check("F401" in rules, f"no analizo el indice: {sorted(rules)}")
+
+
+def test_cli_sin_manifiesto_es_incompleto() -> None:
+    """Un proyecto no reconocido no puede salir con ok: true."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "notas.txt").write_text("hola\n", encoding="utf-8")
+        _commit_all(repo, "sin manifiesto")
+
+        proc = _cli("--project", str(repo), "--validate", "--json")
+
+    payload = json.loads(proc.stdout)  # stdout tiene que ser JSON puro
+    check(proc.returncode == 2, f"esperaba 2, obtuve {proc.returncode}")
+    check(payload["ok"] is False, str(payload)[:300])
+    check(payload["verdict"] == "incompleto", str(payload)[:300])
+    check(payload["exit_code"] == 2, str(payload)[:300])
+    check(payload["unverified"], "no explico que quedo sin verificar")
+
+
+def test_cli_herramienta_ausente_es_incompleto() -> None:
+    """Sin la herramienta el veredicto es incompleto, nunca aprobado."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_limpio(repo)
+        _commit_all(repo, "base")
+
+        proc = _cli(
+            "--project",
+            str(repo),
+            "--validate",
+            "--json",
+            env={"PATH": "/usr/bin:/bin"},
+        )
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 2, f"esperaba 2, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    check(payload["ok"] is False, str(payload)[:300])
+    check(payload["verdict"] == "incompleto", str(payload)[:300])
+    estados = {item["status"] for item in payload["checks"]}
+    check("incompleto" in estados or payload["unverified"], str(payload["checks"]))
+
+
+def test_cli_ignore_conserva_hallazgo_y_motivo() -> None:
+    """--ignore registra el hallazgo original y el motivo declarado."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text("import os\nVALUE = 1\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            "def test_a():\n    assert True\n", encoding="utf-8"
+        )
+        _commit_all(repo, "base")
+
+        proc = _cli(
+            "--project",
+            str(repo),
+            "--validate",
+            "--ignore",
+            "F401:lo usa un plugin",
+            "--json",
+        )
+
+    payload = json.loads(proc.stdout)
+    reglas = {violation["rule"] for violation in payload["violations"]}
+    check("F401" not in reglas, f"F401 sigue bloqueando: {sorted(reglas)}")
+    ignored = payload.get("ignored", [])
+    check(len(ignored) >= 1, str(payload)[:300])
+    check(ignored[0]["rule"] == "F401", str(ignored[0]))
+    check(ignored[0]["reason"] == "lo usa un plugin", str(ignored[0]))
+    check("F401" in payload["ignored_rules"], str(payload["ignored_rules"]))
+
+
+def test_cli_aprobado_solo_si_limpio() -> None:
+    """Un proyecto sin hallazgos pendientes emite ok verdadero y exit 0."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_limpio(repo)
+        _commit_all(repo, "base")
+
+        proc = _cli(
+            "--project",
+            str(repo),
+            "--validate",
+            "--ignore",
+            "S101:assert es el estilo de pytest",
+            "--json",
+        )
+
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 0, f"esperaba 0, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    check(payload["ok"] is True, str(payload)[:300])
+    check(payload["verdict"] == "aprobado", str(payload)[:300])
+    check(payload["exit_code"] == 0, str(payload)[:300])
+    check(payload["violations"] == [], str(payload["violations"]))
+
+
+def test_cli_base_no_depende_de_la_copia_local() -> None:
+    """El mismo SHA bloquea con el archivo local igual, corregido o borrado."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    for estado in ("igual", "corregido", "borrado"):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _proyecto_python(repo)
+            _commit_all(repo, "base")
+            (repo / "app.py").write_text("import os\nVALUE = 1\n", encoding="utf-8")
+            _commit_all(repo, "rompe")
+            if estado == "corregido":
+                (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            elif estado == "borrado":
+                (repo / "app.py").unlink()
+
+            proc = _cli("--project", str(repo), "--validate", "--base", "HEAD~1", "--json")
+
+        payload = json.loads(proc.stdout)
+        check(
+            proc.returncode == 1,
+            f"{estado}: esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}",
+        )
+        rules = {violation["rule"] for violation in payload["violations"]}
+        check("F401" in rules, f"{estado}: no analizo HEAD: {sorted(rules)}")
+        check(payload["checks"], f"{estado}: checks vacio")
+
+
+def _dos_modulos(repo: Path) -> None:
+    """Dos proyectos Python independientes, cada uno con su test."""
+    for name in ("a", "b"):
+        folder = repo / name
+        folder.mkdir()
+        (folder / "pyproject.toml").write_text(
+            f'[project]\nname="{name}"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (folder / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (folder / "tests").mkdir()
+        (folder / "tests" / f"test_{name}.py").write_text(
+            "def test_a():\n    assert True\n", encoding="utf-8"
+        )
+
+
+def test_cli_borrado_en_otro_modulo_no_se_oculta() -> None:
+    """Borrar el ultimo test de A se ve aunque el diff solo edite B."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado: corre tools/setup.ps1")
+        return
+    for modo in ("staged", "base"):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _dos_modulos(repo)
+            _commit_all(repo, "base")
+            _git(repo, "rm", "-q", "a/tests/test_a.py")
+            (repo / "b" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            if modo == "staged":
+                _git(repo, "add", "-A")
+                args: tuple[str, ...] = ("--validate", "--staged")
+            else:
+                _commit_all(repo, "quita test de a y edita b")
+                args = ("--validate", "--base", "HEAD~1")
+
+            proc = _cli("--project", str(repo), *args, "--json")
+
+        payload = json.loads(proc.stdout)
+        reglas = [(violation["rule"], violation["path"]) for violation in payload["violations"]]
+        check(
+            any(rule == "sin-tests" and path.startswith("a") for rule, path in reglas),
+            f"{modo}: {reglas}",
+        )
+
+
+def test_cli_verify_detecta_regresion() -> None:
+    """Un test que falla bloquea en modo de verificacion."""
+    if not (has_tool("ruff") and has_tool("pytest")):
+        skip_test("faltan ruff o pytest: corre tools/setup.ps1")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text(
+            '"""App."""\n\n\ndef value() -> int:\n    """Dos."""\n    return 2\n',
+            encoding="utf-8",
+        )
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""Tests."""\n\nfrom app import value\n\n\ndef test_value() -> None:\n'
+            '    """Valor."""\n    assert value() == 1\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+
+        estatico = _cli("--project", str(repo), "--validate", "--ignore", "S101", "--json")
+        verificado = _cli(
+            "--project", str(repo), "--validate", "--ignore", "S101", "--verify", "--json"
+        )
+
+    payload = json.loads(estatico.stdout)
+    check(estatico.returncode == 0, f"estatico: {estatico.stdout[:300]}")
+    check(payload["verdict"] == "aprobado", str(payload)[:300])
+    check(
+        any(check_item["status"] == "omitida" for check_item in payload["checks"]),
+        str(payload["checks"]),
+    )
+
+    payload = json.loads(verificado.stdout)
+    check(verificado.returncode == 1, f"verificado: {verificado.stdout[:300]}")
+    reglas = {violation["rule"] for violation in payload["violations"]}
+    check("comando-falla" in reglas, f"no bloqueo el test rojo: {sorted(reglas)}")
+    check(
+        any("pytest" in check_item["name"] for check_item in payload["checks"]),
+        str(payload["checks"]),
+    )
+
+
+def test_verify_sin_comando_queda_incompleto() -> None:
+    """Un proyecto sin scripts de test queda incompleto, no aprobado."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "package.json").write_text('{"name": "x", "version": "0.0.0"}', encoding="utf-8")
+        project = lint.Project("node", folder, [])
+
+        status, violations, checks, unverified = portable_quality._verify_project(project, folder)
+
+    check(status == 2, f"esperaba 2, obtuve {status}")
+    check(not violations, str(violations))
+    check(any(item.status == "incompleto" for item in checks), str(checks))
+    check(any("sin comando" in item for item in unverified), str(unverified))
+
+
+def test_refcheck_ignora_docstrings() -> None:
+    """Un import dentro de un docstring no es una dependencia."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "app.py").write_text(
+            '"""Ejemplo de uso:\n\nimport util\n"""\n\nVALUE = 1\n', encoding="utf-8"
+        )
+        found = refcheck.broken_references(root, ["util.py"])
+        check(not found, f"marco un docstring: {found}")
+        (root / "app.py").write_text("import util\n\nVALUE = 1\n", encoding="utf-8")
+        found = refcheck.broken_references(root, ["util.py"])
+
+    check(len(found) == 1 and found[0].rule == "import-roto", str(found))
+
+
+def test_test_quality_assert_real() -> None:
+    """Una asercion comentada no cuenta; un helper real si."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "tests" / "test_app.py"
+        path.parent.mkdir()
+        path.write_text("def test_a():\n    run()  # assert later\n", encoding="utf-8")
+        found = test_quality.analyze(root, "python")
+        check(any(violation.rule == "test-sin-assert" for violation in found), str(found))
+        path.write_text(
+            "import unittest\n\n\nclass T(unittest.TestCase):\n"
+            "    def test_a(self):\n        self.assertEqual(1, 1)\n",
+            encoding="utf-8",
+        )
+        found = test_quality.analyze(root, "python")
+
+    check(not any(violation.rule == "test-sin-assert" for violation in found), str(found))
 
 
 if __name__ == "__main__":

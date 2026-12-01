@@ -23,7 +23,8 @@ public record Task(int id, String title, boolean done) {
       throw new IllegalArgumentException("el titulo no puede estar vacio");
     }
     if (title.codePointCount(0, title.length()) > MAX_TITLE_LENGTH) {
-      throw new IllegalArgumentException("el titulo supera los " + MAX_TITLE_LENGTH + " caracteres");
+      throw new IllegalArgumentException(
+          "el titulo supera los " + MAX_TITLE_LENGTH + " caracteres");
     }
   }
 

@@ -11,6 +11,15 @@ from pathlib import Path
 
 from lintlib.common import ROOT, Command
 
+
+@dataclass(frozen=True)
+class Rule:
+    """Categoria y nombre estable de una regla."""
+
+    category: str
+    name: str
+
+
 CATEGORIES = (
     "calidad",
     "capas",
@@ -918,6 +927,10 @@ _BLOCKING_RULES = {
     "sql-concatenacion",
     "secreto-hardcodeado",
     "go-exec-shell",
+    "cripto-debil",
+    "tls-inseguro",
+    "deserializacion-insegura",
+    "shell-injection",
 }
 
 # Deuda estructural: no la introduce el cambio, pero conviene verla aparte.
@@ -1016,25 +1029,90 @@ def render_text(violations: list[Violation]) -> str:
     return "\n".join(lines)
 
 
-def render_json(violations: list[Violation], ignored: list[str] | None = None) -> str:
-    """Reporte estructurado para agentes."""
-    ordered = sorted(
-        violations, key=lambda item: (item.path, item.line, item.column, item.category)
+@dataclass(frozen=True)
+class Check:
+    """Comprobacion del gate y su resultado."""
+
+    name: str
+    status: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class Report:
+    """Veredicto unico: texto, JSON y exit code salen de la misma fuente."""
+
+    violations: list[Violation]
+    status: int
+    ignored_rules: tuple[str, ...] = ()
+    ignored_violations: tuple[Violation, ...] = ()
+    ignore_reasons: tuple[tuple[str, str], ...] = ()
+    checks: tuple[Check, ...] = ()
+    unverified: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        """Solo una evaluacion completa y sin hallazgos aprueba."""
+        return self.status == 0
+
+    @property
+    def verdict(self) -> str:
+        """Estado legible y estable: aprobado, bloqueado o incompleto."""
+        if self.status == 0:
+            return "aprobado"
+        return "bloqueado" if self.status == 1 else "incompleto"
+
+    @property
+    def exit_code(self) -> int:
+        """Codigo de salida coherente con el veredicto."""
+        return 0 if self.status == 0 else (1 if self.status == 1 else 2)
+
+
+def render_report(report: Report) -> str:
+    """Encabezado legible: veredicto, comprobaciones y lo no verificado."""
+    lines = [f"Estado: {report.verdict} (exit {report.exit_code})"]
+    lines.extend(
+        f"  {check.name}: {check.status}" + (f" - {check.detail}" if check.detail else "")
+        for check in report.checks
     )
-    payload = {
-        "ok": not violations,
-        "total": len(violations),
-        "summary": summary(violations),
-        "by_action": summary_by_action(violations),
+    lines.extend(f"  sin verificar: {item}" for item in report.unverified)
+    return "\n".join(lines)
+
+
+def _ordered(violations: list[Violation] | tuple[Violation, ...]) -> list[Violation]:
+    """Hallazgos en orden estable para el reporte."""
+    return sorted(violations, key=lambda item: (item.path, item.line, item.column, item.category))
+
+
+def render_json(report: Report) -> str:
+    """Reporte estructurado para agentes; sale del veredicto unico."""
+    payload: dict[str, object] = {
+        "ok": report.ok,
+        "verdict": report.verdict,
+        "exit_code": report.exit_code,
+        "total": len(report.violations),
+        "summary": summary(report.violations),
+        "by_action": summary_by_action(report.violations),
         "violations": [
             {**asdict(violation), "action": action_of(violation)}
-            for violation in ordered
+            for violation in _ordered(report.violations)
         ],
+        "checks": [asdict(check) for check in report.checks],
+        "unverified": list(report.unverified),
     }
-    if ignored:
-        payload["ignored_rules"] = sorted(ignored)
+    if report.ignored_rules:
+        reasons = dict(report.ignore_reasons)
+        payload["ignored_rules"] = sorted(report.ignored_rules)
+        payload["ignored"] = [
+            {
+                **asdict(violation),
+                "action": action_of(violation),
+                "reason": reasons.get(violation.rule, ""),
+            }
+            for violation in _ordered(report.ignored_violations)
+        ]
         payload["continue_hint"] = (
             "Puedes continuar: las reglas ignoradas no bloquean. "
-            "Para destrabar un commit usa --skip \"motivo\"."
+            'Para destrabar un commit usa --skip "motivo".'
         )
     return json.dumps(payload, ensure_ascii=False, indent=2)

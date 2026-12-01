@@ -54,9 +54,41 @@ que quede. Nombres, complejidad, capas y SRP quedan como `manual`: cambiarlos
 automáticamente podría romper el diseño.
 
 `--base <rama>` compara contra el merge-base y limita el reporte al diff de la
-rama actual; `--changed` es alias. Sin `--base`, el reporte cubre todo el
-proyecto. Si el diff toca un manifiesto o configuración, se audita el proyecto
-completo; si no hay cambios, sale 0 con reporte vacío.
+rama actual; `--changed` es alias. **El análisis corre sobre el commit `HEAD`,
+no sobre la copia de trabajo**: si el commit rompe algo, falla aunque el archivo
+local esté corregido, borrado o intacto. Las rutas salen de Git y se comprueban
+dentro del árbol materializado de `HEAD`, así que la copia local no altera la
+selección. El diff incluye borrados y renombres: un archivo borrado que otro
+módulo sigue importando se reporta como `import-roto` (en Python los imports
+salen del AST, así que un docstring o un comentario no bloquean; para tests se
+mapea `FooTest.java`, `foo_test.go`, `foo.test.ts` y `test_foo.py` a su archivo
+de producción). Un borrado en un módulo suma ese proyecto al análisis aunque el
+diff solo edite otro. Si el diff toca un manifiesto o configuración, se audita
+el proyecto completo; si no hay cambios, sale 0 con reporte vacío.
+
+Todo modo de validación devuelve el mismo veredicto en texto, JSON y exit code:
+`ok` solo es `true` cuando la evaluación fue completa y sin hallazgos; `verdict`
+es `aprobado`, `bloqueado` o `incompleto`; `checks` dice qué se ejecutó por
+proyecto y `unverified` qué quedó sin verificar (proyecto no reconocido, git o
+herramienta ausente). Una herramienta ausente no se cuenta como hallazgo: deja
+el estado en `incompleto` con exit 2.
+
+`--ignore <regla>[:motivo]` (repetible) destraba una regla puntual: el resto del
+gate sigue igual y el JSON conserva el hallazgo original en `ignored` con su
+`reason`. En proyectos externos, `--staged` audita el **contenido del índice**
+(no el working tree) y suma los borrados: si el cambio elimina el último test,
+`sin-tests` bloquea igual.
+
+### Verificación nativa (`--verify`)
+
+El baseline externo es estático por defecto y lo deja dicho: `checks` incluye
+`verificacion: omitida`. Con `--verify` ejecuta los comandos que el proyecto
+declara —`pytest` en Python, `npm test` y `npm run build` en Node, `go test`,
+`cargo test` y `mvn test`— con timeout propio, sin shell, y reporta cada uno:
+`verificacion: ejecutada` y una entrada por comando con su estado. Un test rojo
+o un build roto bloquea como `comando-falla`; un comando ausente deja el
+proyecto en `incompleto` con el detalle en `unverified`. Las aserciones se
+detectan con el AST en Python: un `# assert later` no cuenta como evidencia.
 
 Para proyectos externos usa `python tools/lint.py --project <ruta> --validate`
 (o pasa la carpeta directo). El baseline portable no ejecuta tests ni cobertura;
@@ -74,6 +106,39 @@ En todos los lenguajes, los puertos (`*Port`, `*UseCase`, `*Gateway`,
 `*Handler`) deben tener 1..4 métodos-verbo y no pueden extender interfaces de
 framework. La capa de aplicación debe depender de la abstracción, no de una
 clase concreta de `infrastructure`/`adapters`/`repo`.
+
+### Contratos entre archivos
+
+El baseline portable suma cinco chequeos deterministas que cruzan archivos. No
+los ve ningún linter de un archivo solo:
+
+| Regla | Qué detecta |
+|---|---|
+| `construccion-inconsistente` | el mismo builder/literal se arma en dos lugares con campos distintos y el campo que falta se lee en el proyecto |
+| `roundtrip-serializacion` | serializar y volver a parsear el mismo valor (`toObject(toJsonString(...))`, `JSON.parse(JSON.stringify(...))`, `json.loads(json.dumps(...))`, etc.) |
+| `enum-sin-cobertura` | un enum que los tests usan tiene valores sin mención |
+| `coleccion-mutable` | un `@Value`/`record` Java expone `List`/`Map`/`Set` sin copia defensiva |
+| `interfaz-funcional-rota` | una interfaz funcional (`Function`, `BiFunction`, ...) gana otro método abstracto |
+
+Son deterministas: el mismo código da el mismo reporte, sin IA ni umbrales
+mágicos. En una revisión de rama, corré
+`python tools/lint.py --project <ruta> --base <rama> --validate` para ver solo
+lo que introduce el cambio; el reporte completo lista la deuda previa.
+
+### Exigencia (strictness)
+
+Además de los contratos, el baseline marca:
+
+- `catch` vacíos o que descartan el error en silencio.
+- `Collectors.toMap` sin función de merge (clave duplicada = excepción).
+- `toLowerCase`/`toUpperCase` sin `Locale` explícito.
+- estado estático mutable (campos, colecciones y `export let`).
+- dinero en `double`/`float` (Java).
+- bloques de código comentado.
+- antipatrones de test: `@Disabled` sin motivo, `assertTrue(true)`,
+  `Thread.sleep`, `.only`, `System.out`/`print`.
+- seguridad: `cripto-debil`, `tls-inseguro`, `deserializacion-insegura` y
+  `shell-injection` (estas cuatro son **bloqueantes**).
 
 ## Lint en cada edición
 

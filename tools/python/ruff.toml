@@ -2,7 +2,11 @@ line-length = 100
 target-version = "py313"
 
 [lint]
-select = ["E", "W", "F", "I", "N", "D", "ARG", "PLR", "C90", "B", "S", "UP", "SIM", "RUF", "T20", "BLE", "A"]
+select = [
+  "E", "W", "F", "I", "N", "D", "ARG", "PLR", "C90", "B", "S", "UP", "SIM", "RUF", "T20",
+  "BLE", "A", "TRY", "RET", "DTZ", "LOG", "PERF", "ASYNC", "PT", "PIE", "FURB", "ERA",
+  "ISC", "C4", "PTH",
+]
 ignore = ["D100", "D203", "D213", "PLR2004", "RUF001", "RUF002", "RUF003"]
 
 [lint.per-file-ignores]

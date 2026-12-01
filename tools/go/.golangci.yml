@@ -42,6 +42,15 @@ linters:
     - predeclared        # sombrea builtins
     - usestdlibvars
     - nolintlint         # //nolint sin explicacion
+    - sqlclosecheck      # rows/Stmt sin cerrar
+    - rowserrcheck       # rows.Err() sin revisar
+    - errchkjson         # json.Marshal sin revisar el error
+    - prealloc           # slices que se pueden preasignar
+    - makezero           # append sobre slice con len inicial
+    - gochecknoinits     # init() esconde dependencias
+    - goconst            # literales repetidos
+    - mirror             # conversiones string/bytes innecesarias
+    - wastedassign       # asignaciones que se pisan
   settings:
     funlen:
       lines: 40

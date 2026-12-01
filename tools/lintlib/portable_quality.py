@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import io
+import json
+import os
 import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -12,6 +19,7 @@ from lintlib import (
     architecture,
     java_quality,
     quality,
+    refcheck,
     test_quality,
     ts_quality,
 )
@@ -20,7 +28,6 @@ from lintlib.common import (
     ROOT,
     TOOLS,
     Command,
-    changed_files,
     exec_external,
     git_files,
     relative,
@@ -96,6 +103,16 @@ RUST_LINTS = (
     "clippy::unimplemented",
     "-D",
     "clippy::dbg_macro",
+    "-D",
+    "clippy::indexing_slicing",
+    "-D",
+    "clippy::cast_possible_truncation",
+    "-D",
+    "clippy::cast_sign_loss",
+    "-D",
+    "clippy::float_cmp",
+    "-D",
+    "clippy::string_slice",
 )
 
 SIZE_RE = re.compile(r"^\s*(.+?):1 archivo de (\d+) lineas \(maximo (\d+)\)")
@@ -166,7 +183,11 @@ def prefixed(violations: list[quality.Violation], prefix: str) -> list[quality.V
     """Prefija las rutas de un proyecto con su carpeta externa."""
     if not prefix:
         return violations
-    return [replace(violation, path=f"{prefix}/{violation.path}") for violation in violations]
+
+    def place(path: str) -> str:
+        return prefix if path in {".", ""} else f"{prefix}/{path}"
+
+    return [replace(violation, path=place(violation.path)) for violation in violations]
 
 
 def external_path(violation: quality.Violation, root: Path) -> quality.Violation:
@@ -219,10 +240,14 @@ def with_fallback(
     project: Project,
     root: Path,
 ) -> list[quality.Violation]:
-    """Anade el fallback solo si no hubo violaciones parseables."""
+    """Anade el fallback solo si la herramienta corrio y no hubo salida parseable.
+
+    Una herramienta ausente (``code is None``) no es un hallazgo de codigo: deja
+    el proyecto en ``incompleto`` y el reporte lo dice en las comprobaciones.
+    """
     found = parse_result(cmd, result, project, root)
     code, _ = result
-    if (code is None or code != 0) and not found:
+    if code is not None and code != 0 and not found:
         found.append(fallback(cmd, result, project, root))
     return found
 
@@ -454,19 +479,7 @@ def maven_check(
     code, output = result
     prefix = project_prefix(project, root)
     if code is None:
-        message = output or "mvn no esta instalado"
-        return 2, [
-            quality.Violation(
-                prefix or ".",
-                1,
-                1,
-                "calidad",
-                "herramienta",
-                message,
-                "portable",
-                False,
-            )
-        ]
+        return 2, []
     if not artifact.exists():
         if code == 0:
             return 0, []
@@ -502,13 +515,7 @@ def java_violations(project: Project, root: Path, fix: bool) -> tuple[int, list[
             status = max(status, check_status)
             out.extend(found)
     else:
-        message = (
-            "Checkstyle y PMD portables requieren Maven; el analisis de arquitectura si corrio"
-        )
-        out.append(
-            quality.Violation(prefix or ".", 1, 1, "calidad", "gradle", message, "portable", False)
-        )
-        status = 1
+        status = 2
     semgrep = run_json_result(
         Command(["semgrep"], report="semgrep-json"),
         [
@@ -585,121 +592,569 @@ def scoped_projects(projects: list[Project], root: Path, changed: set[str]) -> l
     return out
 
 
-def apply_base(
-    projects: list[Project], root: Path, base: str | None
-) -> tuple[list[Project], set[str] | None, int | None]:
-    """Limita los proyectos al diff; devuelve tambien una salida temprana."""
-    if not base:
-        return projects, None, None
-    found = changed_files(base, root)
-    if found is None:
-        print(f"[X] git no pudo comparar {root} contra {base}.")
-        return projects, None, 2
-    changed = set(found)
-    if not changed:
-        print(f"Sin cambios frente a {base}.")
-        return projects, None, 0
-    if any(Path(item).name in CONFIG_NAMES for item in changed):
-        print(f"Cambio de configuracion frente a {base}: proyecto completo.")
-        return projects, None, None
-    scoped = scoped_projects(projects, root, changed)
-    if not scoped:
-        print(f"Sin cambios de codigo frente a {base}.")
-        return projects, None, 0
-    return scoped, changed, None
+INDEX_HEAVY = ("node_modules", "target", "build", "dist", ".venv", "vendor", ".gradle")
+
+
+def _heavy_dirs(root: Path) -> list[Path]:
+    """Lista node_modules/target/etc. para enlazarlos al temporal del indice."""
+    found: list[Path] = []
+    for base, dirs, _files in os.walk(root):
+        if ".git" in dirs:
+            dirs.remove(".git")
+        for heavy in INDEX_HEAVY:
+            if heavy in dirs:
+                found.append(Path(base) / heavy)
+                dirs.remove(heavy)
+    return found
+
+
+def _link_heavy(root: Path, temp: Path) -> None:
+    """Enlaza node_modules/target/etc. para que las herramientas los encuentren."""
+    for heavy in _heavy_dirs(root):
+        target = temp / heavy.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(heavy, target_is_directory=True)
+
+
+def _index_overlay(root: Path) -> Path | None:
+    """Materializa el indice en un temporal con symlinks a las dependencias."""
+    temp = Path(tempfile.mkdtemp(prefix="teacher-index-")).resolve()
+    try:
+        _link_heavy(root, temp)
+        result = subprocess.run(  # noqa: S603 - argumentos fijos, sin shell
+            ["git", "checkout-index", "-a", "--prefix", f"{temp}/"],  # noqa: S607
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        shutil.rmtree(temp, ignore_errors=True)
+        return None
+    if result.returncode != 0:
+        shutil.rmtree(temp, ignore_errors=True)
+        return None
+    return temp
+
+
+def _ref_overlay(root: Path, ref: str) -> Path | None:
+    """Materializa un commit en un temporal, sin tocar el working tree."""
+    temp = Path(tempfile.mkdtemp(prefix="teacher-head-")).resolve()
+    try:
+        _link_heavy(root, temp)
+        archive = subprocess.run(  # noqa: S603 - argumentos fijos, sin shell
+            ["git", "archive", "--format=tar", ref],  # noqa: S607 - git esta en el PATH
+            cwd=root,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if archive.returncode != 0:
+            shutil.rmtree(temp, ignore_errors=True)
+            return None
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as bundle:
+            bundle.extractall(temp, filter="data")
+    except (OSError, subprocess.SubprocessError, tarfile.TarError):
+        shutil.rmtree(temp, ignore_errors=True)
+        return None
+    return temp
+
+
+def _java_main(path: str) -> str | None:
+    """Mapea FooTest.java/FooTests.java/FooIT.java a su Foo.java de main."""
+    name = Path(path).name
+    for suffix in ("Test.java", "Tests.java", "IT.java"):
+        if name.endswith(suffix) and "/src/test/java/" in path:
+            main = name[: -len(suffix)] + ".java"
+            return path.replace("/src/test/java/", "/src/main/java/").replace(name, main)
+    return None
+
+
+def _go_main(path: str) -> str | None:
+    """Mapea foo_test.go a foo.go."""
+    return path[: -len("_test.go")] + ".go" if Path(path).name.endswith("_test.go") else None
+
+
+def _ts_main(path: str) -> str | None:
+    """Mapea foo.test.ts/foo.spec.ts a foo.ts y __tests__/foo.ts a foo.ts."""
+    if ".test." in path:
+        return path.replace(".test.", ".")
+    if ".spec." in path:
+        return path.replace(".spec.", ".")
+    if "/__tests__/" in path:
+        return path.replace("/__tests__/", "/")
+    return None
+
+
+def _python_mains(root: Path, path: str) -> list[str]:
+    """Busca el modulo foo.py de un test_foo.py borrado."""
+    name = Path(path).name
+    if not (name.startswith("test_") and name.endswith(".py")):
+        return []
+    module = name[len("test_") :]
+    return [
+        candidate.relative_to(root).as_posix()
+        for candidate in root.rglob(module)
+        if candidate.name == module and "/tests/" not in candidate.as_posix()
+    ]
+
+
+def dependent_sources(root: Path, deleted: list[str]) -> set[str]:
+    """Archivos main que dependian de tests borrados en el diff."""
+    out: set[str] = set()
+    for path in deleted:
+        candidates: list[str] = []
+        for mapper in (_java_main, _go_main, _ts_main):
+            candidate = mapper(path)
+            if candidate:
+                candidates.append(candidate)
+        candidates.extend(_python_mains(root, path))
+        out.update(candidate for candidate in candidates if (root / candidate).exists())
+    return out
+
+
+KEEP_ALWAYS = {"sin-tests", "import-roto"}
+
+
+@dataclass(frozen=True)
+class Analysis:
+    """Lo que se ejecuto, lo que se encontro y lo que quedo sin verificar."""
+
+    status: int
+    violations: list[quality.Violation]
+    checks: list[quality.Check]
+    warnings: list[str]
+    unverified: list[str]
+
+
+def _check(
+    project: Project, root: Path, status: int, found: list[quality.Violation]
+) -> quality.Check:
+    """Comprobacion de un proyecto con su estado legible."""
+    folder = project.folder.relative_to(root).as_posix() or "."
+    name = f"{project.kind}:{folder}"
+    if status == 2:
+        return quality.Check(name, "incompleto", "falta una herramienta")
+    if found:
+        return quality.Check(name, "hallazgos", f"{len(found)} hallazgo(s)")
+    return quality.Check(name, "ok", "")
 
 
 def collect(
     projects: list[Project], root: Path, fix: bool
-) -> tuple[int, list[quality.Violation], list[str]]:
-    """Valida todos los proyectos y acumula estado, hallazgos y avisos."""
+) -> tuple[int, list[quality.Violation], list[str], list[quality.Check]]:
+    """Valida todos los proyectos y acumula estado, hallazgos, avisos y checks."""
     status = 0
     violations: list[quality.Violation] = []
     warnings: list[str] = []
+    checks: list[quality.Check] = []
     for project in projects:
         project_status, found, project_warnings_found = validate_project(project, root, fix)
         status = max(status, project_status)
         violations.extend(found)
         warnings.extend(project_warnings_found)
-    return status, quality.dedupe(violations), warnings
+        checks.append(_check(project, root, project_status, found))
+    return status, quality.dedupe(violations), warnings, checks
 
 
-def portable_validate(
-    path: Path,
-    fix: bool,
-    as_json: bool,
-    base: str | None = None,
-    ignore: list[str] | None = None,
-    staged: bool = False,
-) -> int:
-    """Audita un proyecto externo y reporta violaciones por archivo."""
-    root = path.resolve()
-    if not root.is_dir():
-        print(f"[X] no existe la carpeta {root}")
-        return 2
-    projects = discover(root)
-    if not projects:
-        print(f"[X] {root}: no encontre un manifiesto de proyecto.")
-        print("    Sin manifiesto no hay proyecto que auditar (no es 'todo limpio').")
-        return 2
-    projects, changed, early = apply_base(projects, root, base)
-    if early is not None:
-        if as_json:
-            print(quality.render_json([]))
-        return early
-    status, violations, warnings = collect(projects, root, fix)
-    if staged:
-        staged_files = git_files(
-            "diff", "--name-only", "--cached", "--diff-filter=ACMR", root=root
+def _unverified(checks: list[quality.Check]) -> list[str]:
+    """Proyectos que no se pudieron verificar completos."""
+    return [check.name for check in checks if check.status == "incompleto"]
+
+
+VERIFY_TIMEOUT = 900
+
+NativeCheck = tuple[int, list[quality.Violation], list[quality.Check], list[str]]
+
+
+@dataclass(frozen=True)
+class NativeCommand:
+    """Comando declarado por el proyecto para verificar comportamiento."""
+
+    label: str
+    argv: tuple[str, ...]
+
+
+def _package_scripts(folder: Path) -> dict[str, str]:
+    """Scripts declarados en package.json; vacio si no se puede leer."""
+    try:
+        data = json.loads((folder / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    scripts = data.get("scripts")
+    if not isinstance(scripts, dict):
+        return {}
+    return {str(key): str(value) for key, value in scripts.items()}
+
+
+def _native_commands(project: Project) -> list[NativeCommand]:
+    """Comandos que el proyecto declara para tests, build o tipos."""
+    folder = project.folder
+    if project.kind == "python":
+        return [NativeCommand("pytest", ("pytest", "-q"))]
+    if project.kind == "node":
+        scripts = _package_scripts(folder)
+        out: list[NativeCommand] = []
+        if "test" in scripts:
+            out.append(NativeCommand("npm test", ("npm", "test", "--silent")))
+        if "build" in scripts:
+            out.append(NativeCommand("npm run build", ("npm", "run", "build", "--silent")))
+        return out
+    if project.kind == "go":
+        return [NativeCommand("go test", ("go", "test", "./..."))]
+    if project.kind == "rust":
+        return [NativeCommand("cargo test", ("cargo", "test", "--quiet"))]
+    if project.kind == "java" and (folder / "pom.xml").is_file():
+        return [NativeCommand("mvn test", ("mvn", "-q", "-B", "test"))]
+    return []
+
+
+def _run_native(command: NativeCommand, folder: Path) -> tuple[int | None, str]:
+    """Ejecuta un comando declarado por el proyecto, sin shell."""
+    exe = shutil.which(command.argv[0])
+    if exe is None:
+        return None, f"[X] falta '{command.argv[0]}'"
+    env = {**os.environ}
+    if command.argv[0].endswith("pytest"):
+        env["PYTHONPATH"] = str(folder)
+    try:
+        proc = subprocess.run(  # noqa: S603 - comando declarado por el proyecto, sin shell
+            [exe, *command.argv[1:]],
+            cwd=folder,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=VERIFY_TIMEOUT,
+            env=env,
         )
-        if staged_files is None:
-            print(f"[X] git no pudo leer el indice de {root}.")
-            return 2
-        staged_set = {name for name in staged_files if (root / name).exists()}
-        if not staged_set:
-            print("Sin cambios en el indice.")
-            return 0
-        violations = [violation for violation in violations if violation.path in staged_set]
-        status = 2 if status == 2 else (1 if violations else 0)
-        warnings = []
-    ignored_rules = {rule for rule in (ignore or []) if rule}
-    ignored = [violation for violation in violations if violation.rule in ignored_rules]
-    if ignored:
-        violations = [violation for violation in violations if violation.rule not in ignored_rules]
-    if changed is not None:
+    except subprocess.TimeoutExpired:
+        return 1, f"[X] '{command.argv[0]}' excedio {VERIFY_TIMEOUT}s"
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def _last_line(output: str) -> str:
+    """Ultima linea con contenido, recortada para el reporte."""
+    for line in reversed(output.splitlines()):
+        if line.strip():
+            return line.strip()[:200]
+    return "fallo sin salida"
+
+
+def _verify_project(project: Project, root: Path) -> NativeCheck:
+    """Ejecuta los comandos nativos del proyecto y reporta cada uno."""
+    folder = project.folder.relative_to(root).as_posix() or "."
+    name = f"{project.kind}:{folder}:verificacion"
+    commands = _native_commands(project)
+    if not commands:
+        check = quality.Check(name, "incompleto", "sin comando declarado")
+        return 2, [], [check], [f"{name}: sin comando de tests o build"]
+    prefix = project_prefix(project, root)
+    status = 0
+    violations: list[quality.Violation] = []
+    checks: list[quality.Check] = []
+    unverified: list[str] = []
+    for command in commands:
+        code, output = _run_native(command, project.folder)
+        command_name = f"{project.kind}:{folder}:{command.label}"
+        if code is None:
+            checks.append(quality.Check(command_name, "incompleto", "herramienta ausente"))
+            unverified.append(f"{command_name}: herramienta ausente")
+            status = max(status, 2)
+            continue
+        # pytest devuelve 5 cuando no recolecta tests: lo reporta sin-tests.
+        if code == 0 or (command.label == "pytest" and code == 5):
+            checks.append(quality.Check(command_name, "ok", ""))
+            continue
+        detail = _last_line(output)
+        checks.append(quality.Check(command_name, "hallazgos", detail))
+        violations.append(
+            quality.Violation(
+                prefix or ".",
+                1,
+                1,
+                "tests",
+                "comando-falla",
+                f"{command.label} fallo: {detail}",
+                "verify",
+                False,
+            )
+        )
+        status = 1
+    return status, violations, checks, unverified
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Alcance del diff: archivos cambiados, removidos y modo de filtro."""
+
+    changed: set[str]
+    deleted: list[str]
+    config: bool = False
+
+
+def _projects_touching(projects: list[Project], root: Path, removed: list[str]) -> list[Project]:
+    """Proyectos que pierden un archivo en el diff (borrado o renombre)."""
+    out: list[Project] = []
+    for project in projects:
+        relative = project.folder.relative_to(root).as_posix()
+        prefix = "" if relative == "." else f"{relative}/"
+        if any(path == relative or path.startswith(prefix) for path in removed):
+            out.append(project)
+    return out
+
+
+def _merge_projects(base: list[Project], extra: list[Project]) -> list[Project]:
+    """Une proyectos sin repetir carpeta."""
+    seen = {project.folder for project in base}
+    out = list(base)
+    out.extend(project for project in extra if project.folder not in seen)
+    return out
+
+
+def _verify_all(
+    projects: list[Project], root: Path
+) -> tuple[int, list[quality.Violation], list[quality.Check], list[str]]:
+    """Ejecuta los comandos nativos de cada proyecto y acumula el resultado."""
+    status = 0
+    violations: list[quality.Violation] = []
+    checks: list[quality.Check] = []
+    unverified: list[str] = []
+    for project in projects:
+        project_status, found, project_checks, project_unverified = _verify_project(project, root)
+        status = max(status, project_status)
+        violations.extend(found)
+        checks.extend(project_checks)
+        unverified.extend(project_unverified)
+    return status, violations, checks, unverified
+
+
+def _verification_note(verify: bool) -> quality.Check:
+    """Deja visible si los tests y el build se ejecutaron o no."""
+    if verify:
+        return quality.Check("verificacion", "ejecutada", "tests y build del proyecto")
+    return quality.Check("verificacion", "omitida", "usa --verify para tests y build")
+
+
+def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False) -> Analysis:
+    """Analiza un arbol materializado (indice o commit) y limita al diff."""
+    projects = discover(overlay)
+    if not projects:
+        return Analysis(2, [], [], [], ["no encontre un manifiesto en el arbol evaluado"])
+    # Un borrado sin archivo de origen inferible igual se audita completo:
+    # puede dejar el proyecto sin tests o romper un import.
+    scoped = (
+        projects if full or not scope.changed else scoped_projects(projects, overlay, scope.changed)
+    )
+    # Un borrado en otro modulo deja su proyecto sin tests aunque el diff no
+    # lo liste como archivo cambiado: ese proyecto tambien se audita.
+    scoped = _merge_projects(scoped, _projects_touching(projects, overlay, scope.deleted))
+    if not scoped:
+        return Analysis(0, [], [], [], [])
+    status, violations, warnings, checks = collect(scoped, overlay, False)
+    violations.extend(refcheck.broken_references(overlay, scope.deleted))
+    if not scope.config:
         violations = [
             violation
             for violation in violations
-            if violation.path in changed or violation.rule in {"herramienta", "gradle"}
+            if violation.path in scope.changed or violation.rule in KEEP_ALWAYS
         ]
-        status = 2 if status == 2 else (1 if violations else 0)
-        warnings = []
-    else:
-        status = max(status, 1 if violations else 0)
-    # Una herramienta ausente no debe tapar un hallazgo real: si hay violaciones,
-    # el gate bloquea igual (y el aviso de herramienta queda en la salida).
-    if status == 2 and violations:
+    checks.append(_verification_note(verify))
+    if verify:
+        verify_status, found, verify_checks, verify_unverified = _verify_all(scoped, overlay)
+        status = max(status, verify_status)
+        violations.extend(found)
+        checks.extend(verify_checks)
+    unverified = _unverified(checks) + (verify_unverified if verify else [])
+    if violations:
         status = 1
+    elif status != 0 or unverified:
+        status = 2
+    else:
+        status = 0
+    return Analysis(status, violations, checks, warnings, unverified)
+
+
+def _removed_paths(root: Path, *revision: str) -> list[str]:
+    """Archivos que desaparecen: borrados y origen de renombres.
+
+    ``git_files`` corre con ``-z``: la salida viene como tokens separados por
+    NUL, asi que un borrado es ``("D", ruta)`` y un renombre
+    ``("R100", origen, destino)``.
+    """
+    tokens = git_files("diff", "--name-status", "--diff-filter=DR", *revision, root=root) or []
+    out: list[str] = []
+    index = 0
+    while index + 1 < len(tokens):
+        status = tokens[index]
+        out.append(tokens[index + 1])
+        index += 3 if status.startswith(("R", "C")) else 2
+    return out
+
+
+def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
+    """Analiza el contenido del indice, no el working tree."""
+    staged_files = git_files("diff", "--name-only", "--cached", "--diff-filter=ACMRD", root=root)
+    if staged_files is None:
+        return Analysis(2, [], [], [], ["git no pudo comparar el indice"])
+    if not staged_files:
+        return Analysis(0, [], [], [], [])
+    overlay = _index_overlay(root)
+    if overlay is None:
+        return Analysis(2, [], [], [], ["git no pudo materializar el indice"])
+    try:
+        deleted = _removed_paths(root, "--cached")
+        changed = {name for name in staged_files if (overlay / name).exists()}
+        changed |= dependent_sources(overlay, deleted)
+        config = any(Path(name).name in CONFIG_NAMES for name in changed)
+        scope = Scope(changed, deleted, config)
+        return _analyze_tree(overlay, scope, config or not changed, verify)
+    finally:
+        shutil.rmtree(overlay, ignore_errors=True)
+
+
+def _base_analysis(root: Path, base: str, verify: bool = False) -> Analysis:
+    """Analiza HEAD (lo que va al PR), no la copia de trabajo."""
+    found = git_files("diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD", root=root)
+    if found is None:
+        return Analysis(2, [], [], [], [f"git no pudo comparar {root} contra {base}"])
+    deleted = _removed_paths(root, f"{base}...HEAD")
+    if not found and not deleted:
+        return Analysis(0, [], [], [], [])
+    overlay = _ref_overlay(root, "HEAD")
+    if overlay is None:
+        return Analysis(2, [], [], [], ["git no pudo materializar HEAD"])
+    try:
+        # La existencia se comprueba en el arbol de HEAD: un archivo borrado o
+        # cambiado en la copia local no altera la seleccion del commit.
+        changed = {path for path in found if (overlay / path).exists()}
+        changed |= dependent_sources(overlay, deleted)
+        config = any(Path(item).name in CONFIG_NAMES for item in changed)
+        scope = Scope(changed, deleted, config)
+        return _analyze_tree(overlay, scope, config or not changed, verify)
+    finally:
+        shutil.rmtree(overlay, ignore_errors=True)
+
+
+def _run_analysis(root: Path, options: ValidateOptions) -> Analysis:
+    """Corre el modo elegido y devuelve el analisis, sin imprimir."""
+    if options.staged:
+        return _staged_analysis(root, options.verify)
+    if options.base:
+        return _base_analysis(root, options.base, options.verify)
+    projects = discover(root)
+    if not projects:
+        return Analysis(2, [], [], [], [f"{root}: no encontre un manifiesto de proyecto"])
+    status, violations, warnings, checks = collect(projects, root, options.fix)
+    checks.append(_verification_note(options.verify))
+    verify_unverified: list[str] = []
+    if options.verify:
+        verify_status, found, verify_checks, verify_unverified = _verify_all(projects, root)
+        status = max(status, verify_status)
+        violations.extend(found)
+        checks.extend(verify_checks)
+    unverified = _unverified(checks) + verify_unverified
+    if violations:
+        status = 1
+    elif status != 0 or unverified:
+        status = 2
+    return Analysis(status, violations, checks, warnings, unverified)
+
+
+def _parse_ignores(specs: tuple[str, ...]) -> tuple[set[str], list[tuple[str, str]]]:
+    """Reglas ignoradas y el motivo declarado con ``regla:motivo``."""
+    rules: set[str] = set()
+    reasons: list[tuple[str, str]] = []
+    for spec in specs:
+        rule, _, reason = spec.partition(":")
+        rule = rule.strip()
+        if not rule:
+            continue
+        rules.add(rule)
+        if reason.strip():
+            reasons.append((rule, reason.strip()))
+    return rules, reasons
+
+
+def _apply_ignores(
+    status: int, violations: list[quality.Violation], ignored_rules: set[str]
+) -> tuple[int, list[quality.Violation], list[quality.Violation]]:
+    """Quita las reglas ignoradas y alinea el estado con lo que queda."""
+    ignored = [violation for violation in violations if violation.rule in ignored_rules]
+    if ignored:
+        violations = [violation for violation in violations if violation.rule not in ignored_rules]
+    if violations:
+        return 1, violations, ignored
+    return (2 if status == 2 else 0), violations, ignored
+
+
+def _print_ignored(
+    ignored: list[quality.Violation], rules: set[str], reasons: dict[str, str]
+) -> None:
+    """Detalle de las reglas ignoradas, con el motivo declarado."""
+    if not ignored:
+        return
+    detail = ", ".join(
+        f"{rule} ({reasons[rule]})" if rule in reasons else rule for rule in sorted(rules)
+    )
+    print(f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de {detail}")
+
+
+def _print_summary(violations: list[quality.Violation]) -> None:
+    """Resumen de bloqueo por regla."""
+    if not violations:
+        return
+    counts: dict[str, int] = {}
+    for violation in violations:
+        counts[violation.rule] = counts.get(violation.rule, 0) + 1
+    summary = ", ".join(
+        f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1])
+    )
+    print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
+    hint = '  - Para continuar: --ignore <regla>[:motivo] o --skip "motivo" en el commit'
+    print(hint)
+
+
+@dataclass(frozen=True)
+class ValidateOptions:
+    """Flags del modo de validacion externa."""
+
+    fix: bool = False
+    base: str | None = None
+    ignore: tuple[str, ...] = ()
+    staged: bool = False
+    verify: bool = False
+
+
+def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> int:
+    """Audita un proyecto externo y emite un veredicto unico."""
+    root = path.resolve()
+    if not root.is_dir():
+        analysis = Analysis(2, [], [], [], [f"no existe la carpeta {root}"])
+    else:
+        analysis = _run_analysis(root, options)
+    ignored_rules, reasons = _parse_ignores(options.ignore)
+    status, violations, ignored = _apply_ignores(
+        analysis.status, analysis.violations, ignored_rules
+    )
+    report = quality.Report(
+        violations=violations,
+        status=status,
+        ignored_rules=tuple(sorted(ignored_rules)),
+        ignored_violations=tuple(ignored),
+        ignore_reasons=tuple(reasons),
+        checks=tuple(analysis.checks),
+        unverified=tuple(analysis.unverified),
+    )
     if as_json:
-        print(quality.render_json(violations, sorted(ignored_rules)))
-        return status
-    suffix = f" (base {base})" if base else ""
-    print(f"\n== validacion externa: {root.name}{suffix} ==")
-    for warning in warnings:
+        print(quality.render_json(report))
+        return report.exit_code
+    print(f"\n== validacion externa: {root.name} ==")
+    print(quality.render_report(report))
+    for warning in analysis.warnings:
         print(f"  aviso: {warning}")
     print(quality.render_text(violations))
-    if ignored:
-        print(
-            f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de "
-            f"{', '.join(sorted(ignored_rules))}"
-        )
-    if violations:
-        counts: dict[str, int] = {}
-        for violation in violations:
-            counts[violation.rule] = counts.get(violation.rule, 0) + 1
-        summary = ", ".join(
-            f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1])
-        )
-        print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
-        print('  - Para continuar: --ignore <regla> (repetible) o --skip "motivo" en el commit')
-    return finish(status)
+    _print_ignored(ignored, ignored_rules, dict(reasons))
+    _print_summary(violations)
+    return report.exit_code

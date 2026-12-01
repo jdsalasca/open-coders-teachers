@@ -55,19 +55,19 @@ def violations(units: list[Unit], language: str) -> list[quality.Violation]:
     for unit in units:
         for start, end in _comment_spans(unit.text, language):
             comment = unit.text[start:end]
-            for key in TICKET_KEY.finditer(comment):
-                out.append(
-                    quality.Violation(
-                        unit.relative,
-                        _line(unit.text, start + key.start()),
-                        1,
-                        "calidad",
-                        "clave-en-comentario",
-                        "la clave de seguimiento no va en el codigo; el comentario explica el motivo",
-                        "tickets",
-                        False,
-                    )
+            out.extend(
+                quality.Violation(
+                    unit.relative,
+                    _line(unit.text, start + key.start()),
+                    1,
+                    "calidad",
+                    "clave-en-comentario",
+                    "la clave de seguimiento no va en el codigo; el comentario explica el motivo",
+                    "tickets",
+                    False,
                 )
+                for key in TICKET_KEY.finditer(comment)
+            )
     return quality.dedupe(out)
 
 

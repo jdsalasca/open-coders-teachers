@@ -6,7 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from lintlib import quality, solid, tickets
+from lintlib import contracts, quality, solid, strictness, tickets
+from lintlib.quality import Rule
 
 PACKAGE_RE = re.compile(r"^\s*package\s+([\w.]+)\s*;", re.MULTILINE)
 IMPORT_RE = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+)\s*;", re.MULTILINE)
@@ -31,14 +32,6 @@ LAYER_RULES = {
     "web": {"repo"},
     "repo": {"web", "service"},
 }
-
-
-@dataclass(frozen=True)
-class Rule:
-    """Categoria y nombre estable de una regla Java."""
-
-    category: str
-    name: str
 
 
 DOMAIN_FRAMEWORK = Rule("capas", "dominio-framework")
@@ -318,13 +311,23 @@ def test_file_violations(path: Path, root: Path) -> list[quality.Violation]:
         out.append(_path_violation(relative, 1, TEST_GIANT, message))
     out.extend(missing_assertions(relative, text))
     if "Thread.sleep" in text:
-        out.append(_path_violation(
-            relative, 1, SLEEP_IN_TEST,
-            "Thread.sleep en un test lo vuelve lento y fragil; usa un reloj o un await"))
+        out.append(
+            _path_violation(
+                relative,
+                1,
+                SLEEP_IN_TEST,
+                "Thread.sleep en un test lo vuelve lento y fragil; usa un reloj o un await",
+            )
+        )
     if "@Mock" in text and "MockitoExtension" not in text:
-        out.append(_path_violation(
-            relative, 1, MOCK_WITHOUT_EXTENSION,
-            "usa @Mock sin @ExtendWith(MockitoExtension.class); los mocks quedan nulos"))
+        out.append(
+            _path_violation(
+                relative,
+                1,
+                MOCK_WITHOUT_EXTENSION,
+                "usa @Mock sin @ExtendWith(MockitoExtension.class); los mocks quedan nulos",
+            )
+        )
     return out
 
 
@@ -382,99 +385,133 @@ DOONNEXT_RE = re.compile(
 NON_PERSISTENCE = {"web", "controller", "service", "application"}
 
 
-def strict_violations(file: JavaFile) -> list[quality.Violation]:
-    """Reglas de exigencia que no cubre ninguna herramienta externa."""
-    out: list[quality.Violation] = []
-    kind = package_kind(file.package)
-    name = Path(file.relative).name
+SECRET_MARKS = ("${", "#{", "example", "dummy", "fake", "placeholder", "test")
 
-    if name.endswith("Controller.java") and "@Transactional" in file.text:
-        line = _line(file.text, file.text.index("@Transactional"))
+HitRules = tuple[tuple[re.Pattern[str], Rule, str], ...]
+
+# Reglas de una sola coincidencia por archivo, en el orden en que se reportan.
+FIRST_HIT_RULES: HitRules = (
+    (
+        PII_LOG_RE,
+        PII_LOG,
+        "el log podria exponer datos personales; registra un identificador, no el dato",
+    ),
+    (
+        SLEEP_RE,
+        SLEEP_PRODUCTION,
+        "Thread.sleep en produccion bloquea el hilo; usa un scheduler o un timeout",
+    ),
+    (
+        SQL_CONCAT_RE,
+        SQL_CONCATENATION,
+        "la consulta se arma por concatenacion; parametriza la query",
+    ),
+    (
+        THROW_FINALLY_RE,
+        THROW_IN_FINALLY,
+        "un throw en finally descarta la excepcion original",
+    ),
+)
+
+STYLE_RULES: HitRules = (
+    (
+        STRING_FORMAT_RE,
+        STRING_FORMAT,
+        "String.format depende del locale; concatena o usa placeholders del logger",
+    ),
+    (
+        OPTIONAL_PRESENT_RE,
+        OPTIONAL_PRESENT,
+        "Optional.ofNullable(x).isPresent() es Objects.nonNull(x)",
+    ),
+    (NULL_LAMBDA_RE, NULL_LAMBDA, "en un predicado usa Objects::isNull o Objects::nonNull"),
+    (
+        OBJECTMAPPER_RE,
+        OBJECTMAPPER_MANUAL,
+        "no instancies un serializador propio; usa el cliente del framework",
+    ),
+    (
+        DOONNEXT_RE,
+        DOONNEXT_SIDE_EFFECT,
+        "doOnNext con efecto sobre estado compartido; mueve el efecto o usa map",
+    ),
+)
+
+
+def _hit(
+    file: JavaFile, pattern: re.Pattern[str], rule: Rule, message: str
+) -> quality.Violation | None:
+    """Primera coincidencia del patron como violacion, si la hay."""
+    match = pattern.search(file.text)
+    if match is None:
+        return None
+    return _path_violation(file.relative, _line(file.text, match.start()), rule, message)
+
+
+def _first_hits(file: JavaFile, rules: HitRules) -> list[quality.Violation]:
+    """Una violacion por regla de primera coincidencia."""
+    hits = (_hit(file, pattern, rule, message) for pattern, rule, message in rules)
+    return [hit for hit in hits if hit is not None]
+
+
+def _annotation_violations(file: JavaFile) -> list[quality.Violation]:
+    """Anotaciones que delatan la capa equivocada."""
+    out: list[quality.Violation] = []
+    if Path(file.relative).name.endswith("Controller.java") and "@Transactional" in file.text:
         out.append(
             _path_violation(
                 file.relative,
-                line,
+                _line(file.text, file.text.index("@Transactional")),
                 TRANSACTIONAL_CONTROLLER,
                 "el controller declara @Transactional; la transaccion pertenece al servicio",
             )
         )
-
+    kind = package_kind(file.package)
     if "@Entity" in file.text and kind in NON_PERSISTENCE:
-        line = _line(file.text, file.text.index("@Entity"))
         out.append(
             _path_violation(
                 file.relative,
-                line,
+                _line(file.text, file.text.index("@Entity")),
                 ENTITY_LOCATION,
                 f"@Entity en la capa {kind}; la persistencia va en infraestructura",
             )
         )
+    return out
 
-    pii = PII_LOG_RE.search(file.text)
-    if pii:
-        out.append(
-            _path_violation(
-                file.relative,
-                _line(file.text, pii.start()),
-                PII_LOG,
-                "el log podria exponer datos personales; registra un identificador, no el dato",
-            )
-        )
 
-    sleep = SLEEP_RE.search(file.text)
-    if sleep:
-        out.append(
-            _path_violation(
-                file.relative,
-                _line(file.text, sleep.start()),
-                SLEEP_PRODUCTION,
-                "Thread.sleep en produccion bloquea el hilo; usa un scheduler o un timeout",
-            )
-        )
-
-    sql = SQL_CONCAT_RE.search(file.text)
-    if sql:
-        out.append(_path_violation(
-            file.relative, _line(file.text, sql.start()), SQL_CONCATENATION,
-            "la consulta se arma por concatenacion; parametriza la query"))
-
-    finally_throw = THROW_FINALLY_RE.search(file.text)
-    if finally_throw:
-        out.append(_path_violation(
-            file.relative, _line(file.text, finally_throw.start()), THROW_IN_FINALLY,
-            "un throw en finally descarta la excepcion original"))
-
+def _secret_violations(file: JavaFile) -> list[quality.Violation]:
+    """Primer secreto literal que no parece un marcador."""
     for secret in SECRET_RE.finditer(file.text):
-        value = secret.group(1)
-        if any(mark in value for mark in ("${", "#{", "example", "dummy", "fake", "placeholder", "test")):
+        if any(mark in secret.group(1) for mark in SECRET_MARKS):
             continue
-        out.append(_path_violation(
-            file.relative, _line(file.text, secret.start()), HARDCODED_SECRET,
-            "secreto literal en el codigo; va en configuracion o secreto del scope"))
-        break
+        return [
+            _path_violation(
+                file.relative,
+                _line(file.text, secret.start()),
+                HARDCODED_SECRET,
+                "secreto literal en el codigo; va en configuracion o secreto del scope",
+            )
+        ]
+    return []
 
-    if RANDOM_RE.search(file.text) and SENSITIVE_NAME_RE.search(Path(file.relative).name):
-        random = RANDOM_RE.search(file.text)
-        out.append(_path_violation(
-            file.relative, _line(file.text, random.start()), INSECURE_RANDOM,
-            "Math.random no es criptografico; usa SecureRandom"))
 
-    for pattern, rule, message in (
-        (STRING_FORMAT_RE, STRING_FORMAT,
-         "String.format depende del locale; concatena o usa placeholders del logger"),
-        (OPTIONAL_PRESENT_RE, OPTIONAL_PRESENT,
-         "Optional.ofNullable(x).isPresent() es Objects.nonNull(x)"),
-        (NULL_LAMBDA_RE, NULL_LAMBDA,
-         "en un predicado usa Objects::isNull o Objects::nonNull"),
-        (OBJECTMAPPER_RE, OBJECTMAPPER_MANUAL,
-         "no instancies un serializador propio; usa el cliente del framework"),
-        (DOONNEXT_RE, DOONNEXT_SIDE_EFFECT,
-         "doOnNext con efecto sobre estado compartido; mueve el efecto o usa map"),
-    ):
-        match = pattern.search(file.text)
-        if match:
-            out.append(_path_violation(file.relative, _line(file.text, match.start()), rule, message))
+def _sensitive_random_violations(file: JavaFile) -> list[quality.Violation]:
+    """Math.random en un archivo cuyo nombre sugiere seguridad."""
+    if not SENSITIVE_NAME_RE.search(Path(file.relative).name):
+        return []
+    return _first_hits(
+        file,
+        ((RANDOM_RE, INSECURE_RANDOM, "Math.random no es criptografico; usa SecureRandom"),),
+    )
 
+
+def strict_violations(file: JavaFile) -> list[quality.Violation]:
+    """Reglas de exigencia que no cubre ninguna herramienta externa."""
+    out: list[quality.Violation] = _annotation_violations(file)
+    out.extend(_first_hits(file, FIRST_HIT_RULES))
+    out.extend(_secret_violations(file))
+    out.extend(_sensitive_random_violations(file))
+    out.extend(_first_hits(file, STYLE_RULES))
     return out
 
 
@@ -502,4 +539,6 @@ def analyze(root: Path) -> list[quality.Violation]:
     units = [solid.Unit(file.relative, file.text, file.imports) for file in main_files]
     out.extend(solid.analyze(units, "java"))
     out.extend(tickets.analyze(units, "java"))
+    out.extend(contracts.analyze(root, "java"))
+    out.extend(strictness.analyze(root, "java"))
     return quality.dedupe(out)

@@ -19,6 +19,11 @@
   <module name="TreeWalker">
     <module name="UnusedImports"/>
     <module name="RedundantImport"/>
+    <module name="StringLiteralEquality"/>
+    <module name="ReturnCount">
+      <property name="max" value="3"/>
+    </module>
+    <module name="RedundantImport"/>
     <module name="AvoidStarImport"/>
     <module name="IllegalImport"/>
     <module name="CustomImportOrder">
@@ -96,6 +101,10 @@
     </module>
     <module name="JavadocMethod">
       <property name="accessModifiers" value="public"/>
+    </module>
+    <module name="RegexpSinglelineJava">
+      <property name="format" value="\.printStackTrace\s*\("/>
+      <property name="message" value="printStackTrace no va: usa el logger con causa"/>
     </module>
   </module>
 </module>

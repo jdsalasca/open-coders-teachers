@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -28,7 +29,9 @@ TEST_PATTERNS = {
 }
 
 ASSERTIONS = {
-    "python": re.compile(r"\bassert\b|pytest\.raises|assert_that"),
+    # Una asercion cuenta si es una sentencia real o una llamada de helper:
+    # "# assert later" no protege nada.
+    "python": re.compile(r"(?m)^\s*assert\b|\bassert[A-Z_]\w*\s*\(|pytest\.raises\("),
     "go": re.compile(r"t\.(?:Error|Fatal|Fail|Errorf|Fatalf)|(?:assert|require)\."),
     "rust": re.compile(r"assert!|assert_eq!|assert_ne!|expect\(|unwrap\("),
     "typescript": re.compile(r"expect\(|assert\(|toThrow|toBe|toEqual"),
@@ -72,6 +75,46 @@ def _violation(relative: str, rule: str, message: str) -> quality.Violation:
     return quality.Violation(relative, 1, 1, "tests", rule, message, "test-quality", False)
 
 
+def _has_assertion(language: str, text: str) -> bool:
+    """True si el test verifica algo de verdad.
+
+    En Python se mira el AST: asi una asercion comentada o dentro de un
+    docstring no cuenta como evidencia. En el resto de lenguajes se mantiene
+    la regla del ecosistema.
+    """
+    if language == "python":
+        return _python_assertion(text)
+    return bool(ASSERTIONS[language].search(text))
+
+
+def _python_assertion(text: str) -> bool:
+    """Asercion real en Python: sentencia o llamada de helper."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return bool(ASSERTIONS["python"].search(text))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            return True
+        if isinstance(node, ast.Call):
+            name = _call_name(node.func)
+            if name and (name.startswith("assert") or name.startswith("self.assert")):
+                return True
+            if name and name.endswith("raises"):
+                return True
+    return False
+
+
+def _call_name(node: ast.expr) -> str:
+    """Nombre completo de una llamada: ``self.assertEqual`` o ``assert_that``."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _call_name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    return ""
+
+
 def _file_violations(path: Path, root: Path, language: str) -> list[quality.Violation]:
     """Tamano, cantidad y aserciones de un archivo de test."""
     relative = path.relative_to(root).as_posix()
@@ -89,7 +132,7 @@ def _file_violations(path: Path, root: Path, language: str) -> list[quality.Viol
                 f"test con {tests} casos; divide por responsabilidad",
             )
         )
-    if tests and not ASSERTIONS[language].search(text):
+    if tests and not _has_assertion(language, text):
         out.append(_violation(relative, "test-sin-assert", "test sin aserciones"))
     return out
 
@@ -100,7 +143,7 @@ def analyze(root: Path, language: str) -> list[quality.Violation]:
         return []
     files = _files(root, language)
     if not files:
-        return [_violation("tests", "sin-tests", "no encontre tests")]
+        return [_violation(".", "sin-tests", "no encontre tests")]
     out: list[quality.Violation] = []
     for path in files:
         out.extend(_file_violations(path, root, language))

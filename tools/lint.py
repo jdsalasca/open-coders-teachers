@@ -69,13 +69,16 @@ from lintlib.portable import (
     project_warnings,
     target_flags,
 )
-from lintlib.portable_quality import portable_validate
+from lintlib.portable_quality import ValidateOptions, portable_validate
 from lintlib.quality import (
+    Check,
+    Report,
     Violation,
     dedupe,
     parse_command,
     parse_generic,
     render_json,
+    render_report,
     render_text,
     to_violation,
 )
@@ -567,6 +570,11 @@ def parse_args() -> argparse.Namespace:
         metavar="REGLA",
         help="ignora una regla concreta (repetible); queda registrado en la salida",
     )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="ejecuta tests y build declarados por el proyecto externo",
+    )
     group.add_argument(
         "--skip",
         nargs="?",
@@ -659,29 +667,68 @@ def run_languages(
     return status, records, violations
 
 
+def _ignore_specs(specs: list[str] | None) -> tuple[set[str], list[tuple[str, str]]]:
+    """Reglas ignoradas y el motivo declarado con ``regla:motivo``."""
+    rules: set[str] = set()
+    reasons: list[tuple[str, str]] = []
+    for spec in specs or []:
+        rule, _, reason = spec.partition(":")
+        rule = rule.strip()
+        if not rule:
+            continue
+        rules.add(rule)
+        if reason.strip():
+            reasons.append((rule, reason.strip()))
+    return rules, reasons
+
+
 def finish_validate(args: argparse.Namespace, status: int, violations: list[Violation]) -> int:
-    """Cierra el modo --validate en texto o JSON."""
+    """Cierra el modo --validate con un veredicto unico en texto o JSON."""
     violations = dedupe(violations)
-    ignored_rules = {rule for rule in (args.ignore or []) if rule}
+    ignored_rules, reasons = _ignore_specs(args.ignore)
     ignored = [violation for violation in violations if violation.rule in ignored_rules]
     if ignored:
         violations = [violation for violation in violations if violation.rule not in ignored_rules]
-    status = max(status, 1 if violations else 0)
+    if violations:
+        status = 1
+    elif status != 2:
+        status = 0
+    report = Report(
+        violations=violations,
+        status=status,
+        ignored_rules=tuple(sorted(ignored_rules)),
+        ignored_violations=tuple(ignored),
+        ignore_reasons=tuple(reasons),
+        unverified=("hay comprobaciones que no se pudieron ejecutar",) if status == 2 else (),
+    )
     if args.json:
-        print(render_json(violations, sorted(ignored_rules)))
-        return status
+        print(render_json(report))
+        return report.exit_code
     print("\n== validacion ==")
+    print(render_report(report))
     print(render_text(violations))
-    if ignored:
-        print(f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de {', '.join(sorted(ignored_rules))}")
+    _print_ignored(ignored, ignored_rules, dict(reasons))
     if violations:
         counts: dict[str, int] = {}
         for violation in violations:
             counts[violation.rule] = counts.get(violation.rule, 0) + 1
-        summary = ", ".join(f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1]))
+        summary = ", ".join(
+            f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1])
+        )
         print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
-        print("  - Para continuar: --ignore <regla> (repetible) o --skip \"motivo\" en el commit")
-    return finish(status)
+        hint = '  - Para continuar: --ignore <regla>[:motivo] o --skip "motivo" en el commit'
+        print(hint)
+    return report.exit_code
+
+
+def _print_ignored(ignored: list[Violation], rules: set[str], reasons: dict[str, str]) -> None:
+    """Detalle de las reglas ignoradas, con el motivo declarado."""
+    if not ignored:
+        return
+    detail = ", ".join(
+        f"{rule} ({reasons[rule]})" if rule in reasons else rule for rule in sorted(rules)
+    )
+    print(f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de {detail}")
 
 
 def lint_all(
@@ -754,7 +801,15 @@ def external_mode(args: argparse.Namespace) -> int | None:
     if args.validate or base:
         if target.is_dir():
             return portable_validate(
-                target, args.fix or args.unsafe, args.json, base, args.ignore, args.staged
+                target,
+                ValidateOptions(
+                    fix=args.fix or args.unsafe,
+                    base=base,
+                    ignore=tuple(args.ignore or ()),
+                    staged=args.staged,
+                    verify=args.verify,
+                ),
+                args.json,
             )
         print("[X] --validate/--base externo necesita una carpeta de proyecto")
         return 2
@@ -1006,7 +1061,7 @@ def empty_result(args: argparse.Namespace) -> int:
     """Sin lenguajes ni docs: explica el caso y devuelve el estado."""
     if args.json:
         if args.validate:
-            print(render_json([]))
+            print(render_json(Report([], 0, checks=(Check("lenguajes", "ok", "sin archivos"),))))
             return 0
         print(
             json.dumps(
@@ -1155,11 +1210,14 @@ def run_mode(args: argparse.Namespace) -> int:
         if args.validate or base:
             return portable_validate(
                 Path(args.project),
-                args.fix or args.unsafe,
+                ValidateOptions(
+                    fix=args.fix or args.unsafe,
+                    base=base,
+                    ignore=tuple(args.ignore or ()),
+                    staged=args.staged,
+                    verify=args.verify,
+                ),
                 args.json,
-                base,
-                args.ignore,
-                args.staged,
             )
         return portable(Path(args.project), args.fix or args.unsafe)
     external = external_mode(args)

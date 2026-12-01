@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from lintlib import nullsafety, quality, solid, tickets
+from lintlib import contracts, nullsafety, quality, solid, strictness, tickets
 
 LAYERS = (
     "domain",
@@ -275,4 +275,6 @@ def analyze(root: Path, language: str) -> list[quality.Violation]:
     out.extend(solid.analyze(units, language))
     out.extend(nullsafety.analyze(units, language))
     out.extend(tickets.analyze(units, language))
+    out.extend(contracts.analyze(root, language))
+    out.extend(strictness.analyze(root, language))
     return quality.dedupe(out)
