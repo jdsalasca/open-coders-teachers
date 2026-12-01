@@ -657,7 +657,7 @@ def _routine_violations(file: JavaFile) -> list[quality.Violation]:
         if brace < 0:
             continue
         body = _java_block(code, brace)
-        lines = body.count("\n") + 1
+        lines = sum(1 for item in body.splitlines() if item.strip())
         branches = len(re.findall(r"\b(?:if|for|while|case)\b|&&|\|\|", body))
         line = _line(code, match.start())
         if lines > ROUTINE_MAX_LINES:

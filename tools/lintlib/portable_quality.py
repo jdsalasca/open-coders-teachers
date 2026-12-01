@@ -602,7 +602,28 @@ def _format_python(project: Project, root: Path, fix: bool) -> tuple[int, list[q
         return 2, []
     if code == 0:
         return 0, []
-    return _format_failure(project_prefix(project, root), "ruff format", output)
+    prefix = project_prefix(project, root)
+    out: list[quality.Violation] = []
+    located = re.findall(r"(?m)^\s*-->\s+(.+?):(\d+):(\d+)\s*$", output)
+    for raw, line, column in located:
+        name = raw.strip()
+        try:
+            name = Path(name).resolve().relative_to(project.folder).as_posix()
+        except ValueError:
+            name = Path(name).name
+        out.append(
+            quality.Violation(
+                f"{prefix}/{name}" if prefix else name,
+                int(line),
+                int(column),
+                "formato",
+                "formato",
+                "ruff format cambiaria este archivo; corre --fix",
+                "formatter",
+                True,
+            )
+        )
+    return (1, out) if out else _format_failure(prefix, "ruff format", output)
 
 
 def _format_go(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
@@ -839,7 +860,13 @@ def dependent_sources(root: Path, deleted: list[str]) -> set[str]:
     return out
 
 
-KEEP_ALWAYS = {"sin-tests", "import-roto"}
+KEEP_ALWAYS = {
+    "sin-tests",
+    "import-roto",
+    "formato",
+    "comando-falla",
+    "sin-tests-ejecutados",
+}
 
 
 @dataclass(frozen=True)
@@ -1018,26 +1045,72 @@ def routine_violations(project: Project, root: Path, language: str) -> list[qual
     return out
 
 
-TS_ROUTINE = re.compile(
-    r"(?:function\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?"
-    r"(?:\([^)]*\)|[\w]+)\s*=>)"
+TS_FUNCTION = re.compile(r"\bfunction\s+(\w+)\s*\(")
+TS_ARROW = re.compile(r"(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>")
+TS_METHOD = re.compile(
+    r"(?m)^\s{2,}(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*"
+    r"(\w+)\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
 )
+TS_CALLBACK = re.compile(r"=>\s*\{")
+
+
+def _ts_metrics(code: str, brace: int, name: str, start: int) -> tuple[str, int, int, int]:
+    """Metrica de un bloque TS ya localizado."""
+    body = test_quality._block(code, brace)
+    lines = sum(1 for line in body.splitlines() if line.strip())
+    branches = len(re.findall(r"\b(?:if|for|while|case)\b|&&|\|\||\?", body))
+    return (name, code.count("\n", 0, start) + 1, lines, branches)
+
+
+def _ts_arrow_brace(code: str, arrow_at: int) -> int:
+    """Llave del cuerpo de una flecha, solo si el cuerpo es un bloque."""
+    brace = arrow_at + 2
+    while brace < len(code) and code[brace] in " \t":
+        brace += 1
+    return brace if brace < len(code) and code[brace] == "{" else -1
+
+
+def _ts_functional(code: str) -> dict[int, tuple[str, int, int, int]]:
+    """Funciones declaradas y flechas con nombre."""
+    out: dict[int, tuple[str, int, int, int]] = {}
+    for match in TS_FUNCTION.finditer(code):
+        brace = code.find("{", code.find(")", match.end()))
+        if brace >= 0:
+            out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
+    for match in TS_ARROW.finditer(code):
+        arrow_at = code.find("=>", match.start())
+        brace = _ts_arrow_brace(code, arrow_at) if arrow_at >= 0 else -1
+        if brace >= 0:
+            out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
+    return out
+
+
+def _ts_methods(code: str) -> dict[int, tuple[str, int, int, int]]:
+    """Metodos de clase con llave en la misma linea."""
+    out: dict[int, tuple[str, int, int, int]] = {}
+    for match in TS_METHOD.finditer(code):
+        brace = match.end() - 1
+        out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
+    return out
+
+
+def _ts_callbacks(code: str) -> dict[int, tuple[str, int, int, int]]:
+    """Callbacks anonimos con cuerpo de bloque."""
+    out: dict[int, tuple[str, int, int, int]] = {}
+    for match in TS_CALLBACK.finditer(code):
+        brace = match.end() - 1
+        out[brace] = _ts_metrics(code, brace, "callback", match.start())
+    return out
 
 
 def _ts_routines(text: str) -> list[tuple[str, int, int, int]]:
-    """Nombre, linea, lineas y ramas de funciones y componentes TS/React."""
+    """Nombre, linea, lineas y ramas de funciones, metodos y callbacks."""
     code = test_quality._code_only(text, "typescript")
-    out: list[tuple[str, int, int, int]] = []
-    for match in TS_ROUTINE.finditer(code):
-        name = match.group(1) or match.group(2) or "anon"
-        brace = code.find("{", match.end())
-        if brace < 0:
-            continue
-        body = test_quality._block(code, brace)
-        lines = body.count("\n") + 1
-        branches = len(re.findall(r"\b(?:if|for|while|case)\b|&&|\|\||\?", body))
-        out.append((name, code.count("\n", 0, match.start()) + 1, lines, branches))
-    return out
+    found = _ts_functional(code)
+    found.update(_ts_methods(code))
+    for brace, value in _ts_callbacks(code).items():
+        found.setdefault(brace, value)
+    return [found[key] for key in sorted(found)]
 
 
 def _has_mypy_config(folder: Path) -> bool:
@@ -1193,13 +1266,31 @@ def _zero_cargo(output: str, _code: int) -> str:
     return ""
 
 
+NPM_COUNTS = (
+    r"Tests:\s+(\d+)\s+passed",
+    r"(\d+)\s+passing",
+    r"# tests (\d+)",
+    r"# pass (\d+)",
+)
+
+
+def _npm_counts(output: str) -> int | None:
+    """Casos ejecutados segun el reporte estructurado del runner."""
+    for pattern in NPM_COUNTS:
+        match = re.search(pattern, output, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def _zero_npm(output: str, _code: int) -> str:
-    """Npm test: sin suites, cero casos o sin reporte de un runner."""
-    if re.search(r"No tests found|Tests:\s+0|0 passed", output):
+    """Npm test: exige un reporte con conteo de casos."""
+    if re.search(r"No tests found", output):
         return "no ejecuto tests"
-    if not re.search(r"(?i)\b(?:tests?|passing|passed|ok|✓)\b", output):
+    counts = _npm_counts(output)
+    if counts is None:
         return "sin reporte de tests"
-    return ""
+    return "no ejecuto tests" if counts == 0 else ""
 
 
 def _zero_maven(output: str, _code: int) -> str:

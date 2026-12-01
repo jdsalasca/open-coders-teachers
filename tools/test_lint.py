@@ -2700,9 +2700,17 @@ def test_formato_python_portable() -> None:
         _cli("--project", str(repo), "--validate", "--ignore", "S101", "--fix", "--json")
         despues = _cli("--project", str(repo), "--validate", "--ignore", "S101", "--json")
 
-    reglas_antes = {violation["rule"] for violation in json.loads(antes.stdout)["violations"]}
+    payload_antes = json.loads(antes.stdout)
+    reglas_antes = {violation["rule"] for violation in payload_antes["violations"]}
     reglas_despues = {violation["rule"] for violation in json.loads(despues.stdout)["violations"]}
     check("formato" in reglas_antes, str(reglas_antes))
+    check(
+        any(
+            violation["rule"] == "formato" and violation["path"] == "bad.py"
+            for violation in payload_antes["violations"]
+        ),
+        str(payload_antes["violations"]),
+    )
     check("formato" not in reglas_despues, str(reglas_despues))
 
 
@@ -2784,6 +2792,10 @@ def test_zero_npm_sin_reporte() -> None:
     check(
         bool(portable_quality._zero_tests("npm test", "v22.1.0", 0)),
         "node --version paso como test",
+    )
+    check(
+        bool(portable_quality._zero_tests("npm test", "test readiness ok", 0)),
+        "un texto sin conteo paso como test",
     )
     check(
         not portable_quality._zero_tests("npm test", "Tests: 3 passed, 3 total", 0),
@@ -2926,7 +2938,31 @@ def test_ts_rutinas() -> None:
         (root / "Ok.tsx").write_text(
             "export function Ok() {\n  return null;\n}\n", encoding="utf-8"
         )
-        project = lint.Project("node", root, [str(root / "App.tsx"), str(root / "Ok.tsx")])
+        (root / "Arrow.tsx").write_text(
+            f"const Arrow = (): null => {{\n{body}\n  return null;\n}};\n", encoding="utf-8"
+        )
+        (root / "Method.tsx").write_text(
+            f"class View {{\n  render(): null {{\n{body}\n    return null;\n  }}\n}}\n",
+            encoding="utf-8",
+        )
+        (root / "Callback.tsx").write_text(
+            f"items.map((x) => {{\n{body}\n  return x;\n}});\n", encoding="utf-8"
+        )
+        (root / "OneLine.tsx").write_text(
+            "const one = (x) => x;\nif (x) { run(); }\n", encoding="utf-8"
+        )
+        project = lint.Project(
+            "node",
+            root,
+            [
+                str(root / "App.tsx"),
+                str(root / "Ok.tsx"),
+                str(root / "Arrow.tsx"),
+                str(root / "Method.tsx"),
+                str(root / "Callback.tsx"),
+                str(root / "OneLine.tsx"),
+            ],
+        )
         found = portable_quality.routine_violations(project, root, "typescript")
 
     check(
@@ -2939,6 +2975,77 @@ def test_ts_rutinas() -> None:
         not any(violation.path == "Ok.tsx" for violation in found),
         str([(violation.path, violation.rule) for violation in found]),
     )
+    for name in ("Arrow.tsx", "Method.tsx", "Callback.tsx"):
+        check(
+            any(violation.rule == "rutina-larga" and violation.path == name for violation in found),
+            f"{name}: {[(violation.path, violation.rule) for violation in found]}",
+        )
+    check(
+        not any(violation.path == "OneLine.tsx" for violation in found),
+        str([(violation.path, violation.rule) for violation in found]),
+    )
+
+
+def test_cli_base_formato_no_depende_de_la_copia() -> None:
+    """--base reporta el formato del commit aunque la copia local este arreglada."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text('"""App."""\n\nVALUE = 1\n', encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\n\ndef test_v() -> None:\n    """V."""\n    assert True\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+        (repo / "app.py").write_text('"""App."""\n\nVALUE=1\n', encoding="utf-8")
+        _commit_all(repo, "rompe formato")
+        (repo / "app.py").write_text('"""App."""\n\nVALUE = 1\n', encoding="utf-8")
+
+        proc = _cli(
+            "--project", str(repo), "--validate", "--base", "HEAD~1", "--ignore", "S101", "--json"
+        )
+
+    payload = json.loads(proc.stdout)
+    formatos = [violation for violation in payload["violations"] if violation["rule"] == "formato"]
+    check(len(formatos) == 1, str(payload["violations"][:5]))
+    check(formatos[0]["path"] == "app.py", str(formatos[0]))
+
+
+def test_cli_staged_formato_lee_el_indice() -> None:
+    """--staged reporta el formato del indice aunque la copia local este arreglada."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text('"""App."""\n\nVALUE=1\n', encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\n\ndef test_v() -> None:\n    """V."""\n    assert True\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+        (repo / "app.py").write_text('"""App."""\n\nVALUE=2\n', encoding="utf-8")
+        _git(repo, "add", "app.py")
+        (repo / "app.py").write_text('"""App."""\n\nVALUE = 2\n', encoding="utf-8")
+
+        proc = _cli("--project", str(repo), "--validate", "--staged", "--ignore", "S101", "--json")
+
+    payload = json.loads(proc.stdout)
+    formatos = [violation for violation in payload["violations"] if violation["rule"] == "formato"]
+    check(len(formatos) == 1, str(payload["violations"][:5]))
+    check(formatos[0]["path"] == "app.py", str(formatos[0]))
 
 
 if __name__ == "__main__":

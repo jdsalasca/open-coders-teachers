@@ -14,7 +14,7 @@ ignore = ["D100", "D203", "D213", "PLR2004", "RUF001", "RUF002", "RUF003"]
 "**/cli/**" = ["T20"]
 "**/main.py" = ["T20"]
 "**/__main__.py" = ["T20"]
-"**/tests/**" = ["T20"]
+"**/tests/**" = ["T20", "S101"]
 
 [lint.pylint]
 max-args = 4
