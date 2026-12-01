@@ -2810,6 +2810,137 @@ def test_coverage_canonico_por_ruta() -> None:
     check(missing == ["typescript-teacher/src/b/order.ts"], str(missing))
 
 
+def test_cli_go_formato() -> None:
+    """Go portable bloquea un archivo que gofmt cambiaria."""
+    if not has_tool("gofmt"):
+        skip_test("gofmt no esta instalado")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "go.mod").write_text("module example.com/x\n\ngo 1.22\n", encoding="utf-8")
+        (repo / "app.go").write_text(
+            "package x\n\nfunc Value( ) int { return 1 }\n", encoding="utf-8"
+        )
+        (repo / "app_test.go").write_text(
+            'package x\n\nimport "testing"\n\nfunc TestValue(t *testing.T) {\n'
+            '\tif Value() != 1 {\n\t\tt.Error("x")\n\t}\n}\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+
+        proc = _cli("--project", str(repo), "--validate", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(
+        any(violation["rule"] == "formato" for violation in payload["violations"]),
+        str(payload["violations"]),
+    )
+
+
+def test_cli_rutina_python() -> None:
+    """Una funcion lineal de 100 lineas bloquea por rutina-larga."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        body = "\n".join(f"    x{i} = {i}" for i in range(100))
+        (repo / "long.py").write_text(f'"""L."""\n\n\ndef larga():\n    """Cien."""\n{body}\n')
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\n\ndef test_v() -> None:\n    """V."""\n    assert True\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+
+        proc = _cli("--project", str(repo), "--validate", "--ignore", "S101", "--json")
+
+    payload = json.loads(proc.stdout)
+    check(
+        any(violation["rule"] == "rutina-larga" for violation in payload["violations"]),
+        str(payload["violations"][:5]),
+    )
+
+
+def test_java_rutinas() -> None:
+    """Constructor largo y metodo complejo bloquean; el metodo corto pasa."""
+    body = "\n".join(f"    int x{i} = {i};" for i in range(50))
+    java = f"""package app;
+
+class A {{
+  A() {{
+{body}
+  }}
+
+  void corto() {{
+    run();
+  }}
+
+  void compleja(int x) {{
+    if (x == 1) {{ run(); }}
+    if (x == 2) {{ run(); }}
+    if (x == 3) {{ run(); }}
+    if (x == 4) {{ run(); }}
+    if (x == 5) {{ run(); }}
+    if (x == 6) {{ run(); }}
+    if (x == 7) {{ run(); }}
+    if (x == 8) {{ run(); }}
+    if (x == 9) {{ run(); }}
+  }}
+}}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "src/main/java/app/A.java"
+        path.parent.mkdir(parents=True)
+        path.write_text(java, encoding="utf-8")
+        found = [
+            violation
+            for file in java_quality.scan(root)
+            for violation in java_quality.strict_violations(file)
+        ]
+
+    reglas = [
+        (violation.line, violation.rule)
+        for violation in found
+        if violation.rule.startswith("rutina")
+    ]
+    check((4, "rutina-larga") in reglas, str(reglas))
+    check(any(rule == "rutina-compleja" for _, rule in reglas), str(reglas))
+    check(not any(line == 55 for line, _ in reglas), str(reglas))
+
+
+def test_ts_rutinas() -> None:
+    """Un componente largo bloquea; el corto pasa."""
+    body = "\n".join(f"  const v{i} = {i};" for i in range(50))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "App.tsx").write_text(
+            f"export function App() {{\n{body}\n  return null;\n}}\n", encoding="utf-8"
+        )
+        (root / "Ok.tsx").write_text(
+            "export function Ok() {\n  return null;\n}\n", encoding="utf-8"
+        )
+        project = lint.Project("node", root, [str(root / "App.tsx"), str(root / "Ok.tsx")])
+        found = portable_quality.routine_violations(project, root, "typescript")
+
+    check(
+        any(
+            violation.rule == "rutina-larga" and violation.path == "App.tsx" for violation in found
+        ),
+        str([(violation.path, violation.rule) for violation in found]),
+    )
+    check(
+        not any(violation.path == "Ok.tsx" for violation in found),
+        str([(violation.path, violation.rule) for violation in found]),
+    )
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):

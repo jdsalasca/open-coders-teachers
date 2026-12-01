@@ -57,6 +57,8 @@ NULL_COMPARISON = Rule("calidad", "comparacion-null")
 OBJECTMAPPER_MANUAL = Rule("calidad", "serializador-manual")
 DOONNEXT_SIDE_EFFECT = Rule("calidad", "doonnext-side-effect")
 CLIENT_IN_LOOP = Rule("calidad", "cliente-en-loop")
+ROUTINE_LONG = Rule("complejidad", "rutina-larga")
+ROUTINE_COMPLEX = Rule("complejidad", "rutina-compleja")
 MOCK_WITHOUT_EXTENSION = Rule("tests", "mockito-sin-extendwith")
 SQL_CONCATENATION = Rule("seguridad", "sql-concatenacion")
 THROW_IN_FINALLY = Rule("calidad", "throw-en-finally")
@@ -392,6 +394,11 @@ CLIENT_CTOR = re.compile(
 )
 BEAN_METHOD = re.compile(r"@Bean\b")
 LOOP_OPEN = re.compile(r"\b(?:for|while)\s*\(")
+METHOD_OPEN = re.compile(
+    r"(?m)^\s*(?:@\w+(?:\([^)]*\))?\s*)*"
+    r"(?:(?:public|private|protected|static|final|abstract|synchronized|native)\s+)*"
+    r"[\w<>\[\], .?]+\s+(\w+)\s*\([^;{}]*\)\s*(?:throws [\w., ]+)?\{"
+)
 SQL_CONCAT_RE = re.compile(r'"[^"\n]*\b(?:select|insert|update|delete)\b[^"\n]*"\s*\+', re.I)
 THROW_FINALLY_RE = re.compile(r"finally\s*\{[^}]*\bthrow\b", re.S)
 SECRET_RE = re.compile(
@@ -633,6 +640,48 @@ def _construction_violations(file: JavaFile) -> list[quality.Violation]:
     return out
 
 
+ROUTINE_MAX_LINES = 40
+ROUTINE_MAX_BRANCHES = 8
+JAVA_KEYWORDS = {"if", "for", "while", "switch", "catch", "try", "synchronized"}
+
+
+def _routine_violations(file: JavaFile) -> list[quality.Violation]:
+    """Metodos y constructores largos o complejos, con nombre y metrica."""
+    code = _java_code(file.text)
+    out: list[quality.Violation] = []
+    for match in METHOD_OPEN.finditer(code):
+        name = match.group(1)
+        if name in JAVA_KEYWORDS:
+            continue
+        brace = code.find("{", match.end() - 1)
+        if brace < 0:
+            continue
+        body = _java_block(code, brace)
+        lines = body.count("\n") + 1
+        branches = len(re.findall(r"\b(?:if|for|while|case)\b|&&|\|\|", body))
+        line = _line(code, match.start())
+        if lines > ROUTINE_MAX_LINES:
+            out.append(
+                _path_violation(
+                    file.relative,
+                    line,
+                    ROUTINE_LONG,
+                    f"{name}: {lines} lineas (maximo {ROUTINE_MAX_LINES}); "
+                    "divide por responsabilidad",
+                )
+            )
+        if branches > ROUTINE_MAX_BRANCHES:
+            out.append(
+                _path_violation(
+                    file.relative,
+                    line,
+                    ROUTINE_COMPLEX,
+                    f"{name}: {branches} ramas (maximo {ROUTINE_MAX_BRANCHES}); extrae pasos",
+                )
+            )
+    return out
+
+
 def _null_violations(file: JavaFile) -> list[quality.Violation]:
     """Comparaciones directas con null, una por cada ocurrencia.
 
@@ -659,6 +708,7 @@ def strict_violations(file: JavaFile) -> list[quality.Violation]:
     """Reglas de exigencia que no cubre ninguna herramienta externa."""
     out: list[quality.Violation] = _annotation_violations(file)
     out.extend(_construction_violations(file))
+    out.extend(_routine_violations(file))
     out.extend(_null_violations(file))
     out.extend(_first_hits(file, FIRST_HIT_RULES))
     out.extend(_secret_violations(file))

@@ -130,8 +130,9 @@ formatter no está declarado, el resultado es `incompleto`; `--fix` lo aplica y
 una segunda corrida no debe generar diff.
 
 El análisis estructural suma métricas por rutina, no solo por archivo: una
-función de más de 40 líneas bloquea como `rutina-larga` y más de 8 ramas como
-`rutina-compleja`, con el nombre de la rutina y la métrica en el mensaje.
+función, constructor, callback o componente de más de 40 líneas bloquea como
+`rutina-larga` y más de 8 ramas como `rutina-compleja`, con el nombre de la
+rutina y la métrica en el mensaje. Aplica a Python, Go, Java y TypeScript/React.
 
 En Java, un serializador o cliente HTTP se detecta por tipo aunque el
 constructor use el nombre completamente calificado. Construirlo en un método

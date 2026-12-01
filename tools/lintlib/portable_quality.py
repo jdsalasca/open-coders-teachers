@@ -399,6 +399,7 @@ def node_violations(project: Project, root: Path, fix: bool) -> tuple[int, list[
         *test_quality.analyze(project.folder, "typescript"),
         *ts_quality.analyze(project.folder),
         *abstractions.analyze(project.folder, "typescript"),
+        *routine_violations(project, root, "typescript"),
     ]
     status = max(status, 1 if extra else 0)
     out.extend(prefixed(extra, project_prefix(project, root)))
@@ -969,14 +970,23 @@ def _go_routines(text: str) -> list[tuple[str, int, int, int]]:
 def routine_violations(project: Project, root: Path, language: str) -> list[quality.Violation]:
     """Rutinas largas o complejas, con nombre, metrica y limite."""
     del root
-    suffix = ".py" if language == "python" else ".go"
+    suffixes = {
+        "python": (".py",),
+        "go": (".go",),
+        "typescript": (".ts", ".tsx"),
+    }.get(language, (".py",))
     out: list[quality.Violation] = []
     for path in project.files:
-        if not path.endswith(suffix):
+        if not path.endswith(suffixes):
             continue
         text = Path(path).read_text(encoding="utf-8", errors="replace")
         display = Path(path).relative_to(project.folder).as_posix()
-        routines = _python_routines(text) if language == "python" else _go_routines(text)
+        if language == "python":
+            routines = _python_routines(text)
+        elif language == "go":
+            routines = _go_routines(text)
+        else:
+            routines = _ts_routines(text)
         for name, line, lines, branches in routines:
             if lines > ROUTINE_MAX_LINES:
                 out.append(
@@ -1005,6 +1015,28 @@ def routine_violations(project: Project, root: Path, language: str) -> list[qual
                         False,
                     )
                 )
+    return out
+
+
+TS_ROUTINE = re.compile(
+    r"(?:function\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?"
+    r"(?:\([^)]*\)|[\w]+)\s*=>)"
+)
+
+
+def _ts_routines(text: str) -> list[tuple[str, int, int, int]]:
+    """Nombre, linea, lineas y ramas de funciones y componentes TS/React."""
+    code = test_quality._code_only(text, "typescript")
+    out: list[tuple[str, int, int, int]] = []
+    for match in TS_ROUTINE.finditer(code):
+        name = match.group(1) or match.group(2) or "anon"
+        brace = code.find("{", match.end())
+        if brace < 0:
+            continue
+        body = test_quality._block(code, brace)
+        lines = body.count("\n") + 1
+        branches = len(re.findall(r"\b(?:if|for|while|case)\b|&&|\|\||\?", body))
+        out.append((name, code.count("\n", 0, match.start()) + 1, lines, branches))
     return out
 
 
