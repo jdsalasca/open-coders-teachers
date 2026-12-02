@@ -197,6 +197,21 @@ Con `--staged` o `--base`, el monorepo ejecuta **todos** los controles sobre el
 árbol del índice o del commit, no sobre la copia de trabajo: formatear o borrar
 un archivo local no cambia el diagnóstico del mismo SHA.
 
+## Revisión de código
+
+Antes de revisar un PR, leé `resources/review/criteria.md`. Es el contrato de
+revisión:
+
+- Seguí **un caso concreto de punta a punta** antes de recomendar una abstracción.
+- Un hallazgo **bloqueante** necesita entrada, estado, contrato, archivo:línea,
+  causa, arreglo mínimo y un test que distinga el defecto del arreglo.
+- Si el argumento es "queda más limpio" o no hay test que distinga, es una
+  **sugerencia**, no un bloqueo.
+- Tratá ausencia, dato inválido y desactivación explícita como casos distintos;
+  no asumas que el fallback conserva la intención.
+- Los tests afirman valores, límites o efectos exactos; una subcadena o un
+  resultado fabricado no prueban el contrato.
+
 ## Patrones y ADR
 
 Los patrones que usa el repo están en `resources/patterns/README.md`. Si cambias
