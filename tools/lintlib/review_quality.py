@@ -584,13 +584,14 @@ def _roundtrip_variable(text: str, language: str) -> list[Finding]:
 
 def _has_cardinality(scope: str, receiver: str) -> bool:
     """True si el test afirma el tamano de la misma coleccion."""
+    name = re.escape(receiver)
     patterns = (
-        rf"len\s*\(\s*{re.escape(receiver)}\b",
-        rf"\b{re.escape(receiver)}\s*\.\s*(?:size|count|length)\s*\(",
-        rf"\b{re.escape(receiver)}\s*\.\s*Count\b",
-        rf"\b(?:size|hasSize|count)\s*\([^)]*\b{re.escape(receiver)}\b",
-        rf"assert\w*\s*\([^)]*\b{re.escape(receiver)}\b[^)]*"
-        rf"\b(?:size|count|length)\b",
+        rf"len\s*\(\s*{name}\b",
+        rf"\b{name}\s*\.\s*(?:size|count|length)\b",
+        rf"\b{name}\s*\.\s*Count\b",
+        rf"\b(?:size|hasSize|count|toHaveLength)\s*\([^)]*\b{name}\b",
+        rf"\b{name}\b[^\n]*\b(?:size|hasSize|count|length|toHaveLength)\b",
+        rf"\b(?:size|hasSize|count|toHaveLength)\b[^\n]*\b{name}\b",
     )
     return any(re.search(pattern, scope) for pattern in patterns)
 
@@ -675,6 +676,7 @@ def _weak_asserts(text: str, language: str) -> list[Finding]:
     """Tests con subcadenas numericas o findFirst sin cardinalidad."""
     out: list[Finding] = []
     for start, scope in _test_scopes(text, language):
+        code = _code(scope, language)
         out.extend(
             _substring_finding(start, scope, match)
             for match in re.finditer(
@@ -687,8 +689,8 @@ def _weak_asserts(text: str, language: str) -> list[Finding]:
         )
         out.extend(
             finding
-            for match in re.finditer(r"(\w+)\s*\.\s*findFirst\s*\(", scope)
-            if (finding := _findfirst_finding(start, scope, match)) is not None
+            for match in re.finditer(r"(\w+)\s*\.\s*findFirst\s*\(", code)
+            if (finding := _findfirst_finding(start, code, match)) is not None
         )
     return out
 
