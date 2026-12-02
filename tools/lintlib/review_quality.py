@@ -584,9 +584,11 @@ def _scan_try(stmt: ast.Try, state: _EffectState, out: list[tuple[int, str]]) ->
 
 
 def _scan_loop(stmt: ast.stmt, state: _EffectState, out: list[tuple[int, str]]) -> None:
-    """Un loop puede no ejecutarse: revisa sus cuerpos sin garantizar estado."""
-    _scan_effects(getattr(stmt, "body", []), state.copy(), out)
+    """Un loop puede no ejecutarse: escritura posible, outbox no garantizado."""
+    body = state.copy()
+    _scan_effects(getattr(stmt, "body", []), body, out)
     _scan_effects(getattr(stmt, "orelse", []), state.copy(), out)
+    state.writes = state.writes or body.writes
 
 
 def _scan_stmt(stmt: ast.stmt, state: _EffectState, out: list[tuple[int, str]]) -> None:
