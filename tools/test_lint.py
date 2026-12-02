@@ -3958,7 +3958,8 @@ def test_skip_en_repo_activa_fast() -> None:
     finally:
         lint.ROOT = original
     check(reason == "motivo", str(reason))
-    check(args.fast, "el skip no activo fast en el repo")
+    check(getattr(args, "skip_native", False), "el skip no apago build/tests")
+    check(not args.fast, "el skip no debe apagar el analisis estatico")
     check(not args.verify, "el skip no apago la verificacion")
 
 

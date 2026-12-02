@@ -603,11 +603,25 @@ def architecture_lines(lang: Lang) -> tuple[int, list[str]]:
     return (1 if found else 0), lines
 
 
-def report(
+NATIVE_REPORTS = {"pytest", "vitest", "go-test", "maven-test", "coverage"}
+
+
+def _is_native_command(cmd: Command) -> bool:
+    """True para build, tests y cobertura: lo unico que omite --skip."""
+    return cmd.category in {"tests", "cobertura"} or cmd.report in NATIVE_REPORTS
+
+
+def _should_skip(cmd: Command, fast: bool, skip_native: bool) -> bool:
+    """Omite un comando por --fast o por --skip."""
+    return (fast and not cmd.file_exts) or (skip_native and _is_native_command(cmd))
+
+
+def report(  # noqa: PLR0913, PLR0917
     lang: Lang,
     files: list[str],
     fix: tuple[Command, ...] = (),
     fast: bool = False,
+    skip_native: bool = False,
 ) -> tuple[int, list[str]]:
     """Corre el linter. 0 limpio, 1 problemas, 2 herramienta ausente."""
     lines = [f"== {lang.name} ({len(files)} archivo(s)) =="]
@@ -621,7 +635,7 @@ def report(
     status = max(status, arch_status)
     lines.extend(arch_lines)
     for cmd in lang.check:
-        if fast and not cmd.file_exts:
+        if _should_skip(cmd, fast, skip_native):
             continue
         if not should_run(cmd, lang, files):
             continue
@@ -637,11 +651,12 @@ def report(
     return status, lines
 
 
-def report_validate(
+def report_validate(  # noqa: PLR0913, PLR0917
     lang: Lang,
     files: list[str],
     fix: tuple[Command, ...] = (),
     fast: bool = False,
+    skip_native: bool = False,
 ) -> tuple[int, list[str], list[Violation]]:
     """Corre el linter y devuelve violaciones normalizadas por archivo."""
     lines = [f"== {lang.name} ({len(files)} archivo(s)) =="]
@@ -656,7 +671,7 @@ def report_validate(
     if arch:
         status = 1
     for cmd in lang.check:
-        if fast and not cmd.file_exts:
+        if _should_skip(cmd, fast, skip_native):
             continue
         if not should_run(cmd, lang, files):
             continue
@@ -837,11 +852,19 @@ def run_languages(
         commands = lang.fix_unsafe if args.unsafe else lang.fix
         if validate:
             lang_status, lines, found = report_validate(
-                lang, by_lang[lang.name], commands if fixers else (), args.fast
+                lang,
+                by_lang[lang.name],
+                commands if fixers else (),
+                args.fast,
+                getattr(args, "skip_native", False),
             )
         else:
             lang_status, lines = report(
-                lang, by_lang[lang.name], commands if fixers else (), args.fast
+                lang,
+                by_lang[lang.name],
+                commands if fixers else (),
+                args.fast,
+                getattr(args, "skip_native", False),
             )
             found = []
         status = max(status, lang_status)
@@ -1541,8 +1564,7 @@ def _consume_hook_skip(args: argparse.Namespace) -> str | None:
     if skip_reason:
         # El analisis estatico sigue; solo se omite build, tests y cobertura.
         args.verify = False
-        if not args.project:
-            args.fast = True
+        args.skip_native = True
     args.skip_reason = skip_reason
     return skip_reason
 
