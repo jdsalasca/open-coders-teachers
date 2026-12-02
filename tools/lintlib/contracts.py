@@ -21,7 +21,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from lintlib import quality
+from lintlib import quality, test_quality
 
 SOURCES: dict[str, tuple[str, ...]] = {
     "java": (".java",),
@@ -461,7 +461,7 @@ ENUMS: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {
     ),
     "typescript": (
         re.compile(r"\benum\s+([A-Z]\w*)\s*\{", re.S),
-        re.compile(r"(?:^|,)\s*([A-Za-z_]\w*)\s*=", re.M),
+        re.compile(r"(?:^|,)\s*([A-Za-z_]\w*)\s*(?=[,=]|$)"),
     ),
     "python": (
         re.compile(r"class\s+([A-Z]\w*)\s*\(\s*(?:enum\.)?(?:Enum|IntEnum|StrEnum)\s*\)\s*:", re.S),
@@ -514,12 +514,22 @@ def _enum_reference(language: str, enum: str, value: str) -> re.Pattern[str]:
     return re.compile(rf"\b{re.escape(enum)}\s*\.\s*{re.escape(value)}\b")
 
 
+JAVA_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def _test_text(source: SourceFile, language: str) -> str:
+    """Texto del test sin comentarios ni strings: un comentario no cubre."""
+    if language == "java":
+        return JAVA_COMMENT.sub("", source.text)
+    return test_quality._code_only(source.text, language)
+
+
 def enum_coverage_violations(files: list[SourceFile], language: str) -> list[quality.Violation]:
     """Reporta valores de enum que ningun test menciona."""
     tests = [source for source in files if source.is_test]
     if not tests:
         return []
-    test_text = "\n".join(source.text for source in tests)
+    test_text = "\n".join(_test_text(source, language) for source in tests)
     out: list[quality.Violation] = []
     for enum in enum_declarations(files, language):
         if not re.search(rf"\b{re.escape(enum.name)}\b", test_text):
@@ -559,22 +569,35 @@ def java_value_object_violations(files: list[SourceFile]) -> list[quality.Violat
     """Reporta value objects Java que exponen una coleccion mutable."""
     out: list[quality.Violation] = []
     for source in files:
-        if source.is_test or JAVA_COPY.search(source.text):
+        if source.is_test:
             continue
         out.extend(_value_class(source))
         out.extend(_record(source))
     return out
 
 
+def _field_name(field_text: str) -> str:
+    """Nombre del campo de una declaracion de coleccion."""
+    match = re.search(r"(\w+)\s*[;=]", field_text)
+    return match.group(1) if match else ""
+
+
 def _value_class(source: SourceFile) -> list[quality.Violation]:
-    """Revisa una clase anotada con ``@Value`` de Lombok."""
+    """Revisa una clase anotada con ``@Value`` de Lombok, campo por campo."""
     out: list[quality.Violation] = []
     for match in JAVA_VALUE_CLASS.finditer(source.text):
+        name = match.group(1)
         body = _split_blocks(source.text, match.start())
+        constructor = re.search(rf"\b{name}\s*\([^)]*\)\s*\{{", body)
+        ctor_body = _split_blocks(body, constructor.start()) if constructor else ""
         for field in JAVA_COLLECTION.finditer(body):
+            field_name = _field_name(field.group(0))
+            assignment = re.search(rf"this\.{re.escape(field_name)}\s*=\s*([^;]+);", ctor_body)
+            if assignment and JAVA_SAFE_COPY.search(assignment.group(1)):
+                continue
             message = (
-                f"`{match.group(1)}` expone una coleccion mutable sin copia; "
-                "copiala en el constructor (List.copyOf/Map.copyOf/Set.copyOf)"
+                f"`{name}.{field_name}` expone una coleccion compartida; "
+                "copiala en el constructor con List.copyOf/Map.copyOf/Set.copyOf"
             )
             out.append(
                 _violation(
@@ -587,24 +610,76 @@ def _value_class(source: SourceFile) -> list[quality.Violation]:
     return out
 
 
+JAVA_SAFE_COPY = re.compile(
+    r"\b(?:List|Set|Map)\.copyOf\s*\(|"
+    r"new\s+(?:ArrayList|HashSet|LinkedHashSet|TreeSet|HashMap|LinkedHashMap|TreeMap)"
+    r"\s*(?:<[^>]*>)?\s*\(|\.toList\s*\(\s*\)"
+)
+JAVA_COLLECTION_COMPONENT = re.compile(r"^(?:List|Set|Map|Collection)<")
+
+
+def _split_components(raw: str) -> list[tuple[str, str]]:
+    """(tipo, nombre) de los componentes de un record, por coma de primer nivel."""
+    out: list[tuple[str, str]] = []
+    depth = 0
+    current: list[str] = []
+    for char in raw:
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth = max(0, depth - 1)
+        if char == "," and depth == 0:
+            out.append(("".join(current).strip(), ""))
+            current = []
+            continue
+        current.append(char)
+    if current:
+        out.append(("".join(current).strip(), ""))
+    parsed: list[tuple[str, str]] = []
+    for component, _ in out:
+        match = re.search(r"(\w+)\s*$", component)
+        if match:
+            parsed.append((component, match.group(1)))
+    return parsed
+
+
+def _constructor_body(text: str, name: str, start: int) -> str:
+    """Cuerpo del constructor compacto o canonico del record."""
+    match = re.search(rf"\b{re.escape(name)}\s*(?:\([^)]*\))?\s*\{{", text[start:])
+    if not match:
+        return ""
+    return _split_blocks(text, start + match.start())
+
+
 def _record(source: SourceFile) -> list[quality.Violation]:
-    """Revisa los componentes de un ``record`` Java."""
+    """Revisa los componentes de un ``record`` Java uno por uno."""
     out: list[quality.Violation] = []
     for match in JAVA_RECORD.finditer(source.text):
-        if not JAVA_COLLECTION.search(match.group(2)):
+        name = match.group(1)
+        collection = [
+            field
+            for component, field in _split_components(match.group(2))
+            if JAVA_COLLECTION_COMPONENT.search(component)
+        ]
+        if not collection:
             continue
-        message = (
-            f"`{match.group(1)}` expone una coleccion mutable sin copia; "
-            "copiala en el constructor compacto (List.copyOf/Map.copyOf/Set.copyOf)"
-        )
-        out.append(
-            _violation(
-                source.relative,
-                _line(source.text, match.start()),
-                "coleccion-mutable",
-                message,
+        body = _constructor_body(source.text, name, match.end())
+        for field in collection:
+            assignment = re.search(rf"this\.{re.escape(field)}\s*=\s*([^;]+);", body)
+            if assignment and JAVA_SAFE_COPY.search(assignment.group(1)):
+                continue
+            message = (
+                f"`{name}.{field}` expone una coleccion compartida; "
+                "copiala en el constructor compacto con List.copyOf/Set.copyOf/Map.copyOf"
             )
-        )
+            out.append(
+                _violation(
+                    source.relative,
+                    _line(source.text, match.start()),
+                    "coleccion-mutable",
+                    message,
+                )
+            )
     return out
 
 

@@ -405,7 +405,10 @@ SECRET_RE = re.compile(
     r'(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b\s*=\s*"([^"\n]{6,})"'
 )
 RANDOM_RE = re.compile(r"\bMath\s*\.\s*random\s*\(")
-NULL_COMPARISON_RE = re.compile(r"(?:==|!=)\s*\(?\s*null\s*\)?|\bnull\s*\)?\s*(?:==|!=)")
+NULL_COMPARISON_RE = re.compile(
+    r"(?:==|!=)\s*(?:[\s()]|\([^()]*\))*null\s*\)*"
+    r"|\bnull\s*\)*\s*(?:==|!=)"
+)
 SENSITIVE_NAME_RE = re.compile(r"(?i)(token|secret|password|session|nonce)")
 DOONNEXT_RE = re.compile(
     r"\.\s*doOnNext\s*\(\s*\w+\s*->\s*[^)]*\.(?:add|set|put|remove|sort|clear)\s*\("

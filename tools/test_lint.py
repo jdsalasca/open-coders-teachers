@@ -2810,7 +2810,15 @@ def test_zero_npm_sin_reporte() -> None:
         "una suite toda omitida paso como test",
     )
     check(
-        not portable_quality._zero_tests("npm test", "Tests: 3 passed, 3 total", 0),
+        bool(portable_quality._zero_tests("npm test", "Tests: 1 passed", 0)),
+        "un texto con Tests: paso como test",
+    )
+    check(
+        not portable_quality._zero_tests(
+            "npm test",
+            "Test Suites: 1 passed, 1 total\nTests: 3 passed, 3 total\nTime: 1s",
+            0,
+        ),
         "un runner real no deberia bloquear",
     )
 
@@ -2975,6 +2983,14 @@ def test_ts_rutinas() -> None:
             "export function wrapper() {\n  if (x) {\n    run();\n  }\n}\n",
             encoding="utf-8",
         )
+        (root / "GenericFunction.tsx").write_text(
+            f"export function generic<T>(x: T): T {{\n{body}\n  return x;\n}}\n",
+            encoding="utf-8",
+        )
+        (root / "GenericArrow.tsx").write_text(
+            f"const genericArrow = <T,>(x: T): T => {{\n{body}\n  return x;\n}};\n",
+            encoding="utf-8",
+        )
         project = lint.Project(
             "node",
             root,
@@ -2988,6 +3004,8 @@ def test_ts_rutinas() -> None:
                 str(root / "Generic.tsx"),
                 str(root / "ObjectReturn.tsx"),
                 str(root / "IfOnly.tsx"),
+                str(root / "GenericFunction.tsx"),
+                str(root / "GenericArrow.tsx"),
             ],
         )
         found = portable_quality.routine_violations(project, root, "typescript")
@@ -3008,6 +3026,8 @@ def test_ts_rutinas() -> None:
         "Callback.tsx",
         "Generic.tsx",
         "ObjectReturn.tsx",
+        "GenericFunction.tsx",
+        "GenericArrow.tsx",
     ):
         check(
             any(violation.rule == "rutina-larga" and violation.path == name for violation in found),
@@ -3116,6 +3136,199 @@ def test_formato_dos_archivos_mismo_nombre() -> None:
         violation["path"] for violation in payload["violations"] if violation["rule"] == "formato"
     )
     check(paths == ["first/converter.py", "second/converter.py"], str(paths))
+
+
+def test_head_overlay_ignora_export_ignore() -> None:
+    """El arbol de HEAD incluye archivos con export-ignore."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / "quote.py").write_text('"""Q."""\n\nVALUE=1\n', encoding="utf-8")
+        (repo / ".gitattributes").write_text("quote.py export-ignore\n", encoding="utf-8")
+        _commit_all(repo, "base")
+        overlay = portable_quality.materialize_head(repo)
+        try:
+            check(overlay is not None, "no materializo HEAD")
+            overlay = cast(Path, overlay)
+            check((overlay / "quote.py").is_file(), "export-ignore omitio quote.py")
+        finally:
+            if overlay is not None:
+                shutil.rmtree(overlay, ignore_errors=True)
+
+
+def test_cli_base_detecta_export_ignore() -> None:
+    """--base detecta el formato de un archivo con export-ignore."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text('"""App."""\n\nVALUE = 1\n', encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\n\ndef test_v() -> None:\n    """V."""\n    assert True\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+        (repo / "quote.py").write_text('"""Q."""\n\nVALUE=1\n', encoding="utf-8")
+        (repo / ".gitattributes").write_text("quote.py export-ignore\n", encoding="utf-8")
+        _commit_all(repo, "rompe formato")
+        (repo / "quote.py").write_text('"""Q."""\n\nVALUE = 1\n', encoding="utf-8")
+
+        proc = _cli(
+            "--project", str(repo), "--validate", "--base", "HEAD~1", "--ignore", "S101", "--json"
+        )
+
+    payload = json.loads(proc.stdout)
+    formatos = [violation for violation in payload["violations"] if violation["rule"] == "formato"]
+    check(
+        any(violation["path"] == "quote.py" for violation in formatos),
+        str(payload["violations"][:5]),
+    )
+
+
+def test_pytest_xfail_solo_bloquea() -> None:
+    """Una suite con solo xfail no es evidencia de entrega."""
+    check(
+        bool(portable_quality._zero_tests("pytest", "1 xfailed in 0.01s", 0)),
+        "xfail solo paso como test",
+    )
+    check(
+        not portable_quality._zero_tests("pytest", "1 passed, 1 xfailed in 0.01s", 0),
+        "un pase real con un xfail fue rechazado",
+    )
+
+
+def test_java_null_parentesis_y_cast() -> None:
+    """Parentesis anidados y casts no esquivan la regla de null."""
+    java = """package app;
+
+class A {
+  void f(Object item) {
+    if (item == ((null))) { return; }
+    if (item == (Object) null) { return; }
+    if (item != ((Object) null)) { return; }
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "src/main/java/app/A.java"
+        path.parent.mkdir(parents=True)
+        path.write_text(java, encoding="utf-8")
+        found = [
+            violation
+            for file in java_quality.scan(root)
+            for violation in java_quality.strict_violations(file)
+        ]
+
+    check(
+        len([v for v in found if v.rule == "comparacion-null"]) == 3,
+        str([(v.line, v.rule) for v in found]),
+    )
+
+
+def test_java_record_copia_defensiva() -> None:
+    """El record comparte la lista salvo copia en su propio constructor."""
+    casos = {
+        "directo": (
+            "record Cart(List<String> items) {\n  Cart { this.items = items; }\n}\n",
+            1,
+        ),
+        "vista": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { this.items = Collections.unmodifiableList(items); }\n}\n",
+            1,
+        ),
+        "copia": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { this.items = List.copyOf(items); }\n}\n",
+            0,
+        ),
+        "otro metodo": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { this.items = items; }\n"
+            "  List<String> safe() { return List.copyOf(items); }\n}\n",
+            1,
+        ),
+        "arraylist": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { this.items = new ArrayList<>(items); }\n}\n",
+            0,
+        ),
+    }
+    for label, (text, esperados) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cart.java").write_text(text, encoding="utf-8")
+            found = contracts.analyze(root, "java")
+        copias = [v for v in found if v.rule == "coleccion-mutable"]
+        check(len(copias) == esperados, f"{label}: {copias}")
+
+
+def test_enum_no_cuenta_comentarios() -> None:
+    """Un valor de enum mencionado en un comentario sigue sin cobertura."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "status.ts").write_text(
+            "enum Status { Ready, Cancelled, Closed }\n", encoding="utf-8"
+        )
+        (root / "status.test.ts").write_text(
+            "// Status.Cancelled y Status.Closed\n"
+            "describe('x', () => { expect(Status.Ready).toBe(Status.Ready); });\n",
+            encoding="utf-8",
+        )
+        found = contracts.analyze(root, "typescript")
+
+    enum = [v for v in found if v.rule == "enum-sin-cobertura"]
+    check(len(enum) == 1, str(found))
+    check("Cancelled" in enum[0].message and "Closed" in enum[0].message, enum[0].message)
+
+
+def test_cli_verify_xfail_bloquea() -> None:
+    """Una suite con solo xfail no aprueba la entrega."""
+    if not (has_tool("ruff") and has_tool("pytest")):
+        skip_test("faltan ruff o pytest")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text(
+            '"""App."""\n\n\ndef value() -> int:\n    """Dos."""\n    return 2\n',
+            encoding="utf-8",
+        )
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\nimport pytest\n\nfrom app import value\n\n\n'
+            '@pytest.mark.xfail(reason="bug conocido")\n'
+            'def test_value() -> None:\n    """V."""\n    assert value() == 1\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+
+        proc = _cli(
+            "--project",
+            str(repo),
+            "--validate",
+            "--ignore",
+            "S101",
+            "--verify",
+            "--json",
+        )
+
+    payload = json.loads(proc.stdout)
+    check(
+        any(violation["rule"] == "sin-tests-ejecutados" for violation in payload["violations"]),
+        str(payload["violations"]),
+    )
 
 
 if __name__ == "__main__":

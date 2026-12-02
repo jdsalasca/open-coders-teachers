@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -787,24 +785,76 @@ def _index_overlay(root: Path) -> Path | None:
     return temp
 
 
+def _head_entries(root: Path, ref: str) -> list[tuple[str, str, str]] | None:
+    """Entradas del arbol de Git, sin filtros de exportacion."""
+    result = subprocess.run(  # noqa: S603 - argumentos fijos, sin shell
+        ["git", "ls-tree", "-r", "-z", "--full-tree", ref],  # noqa: S607
+        cwd=root,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    entries: list[tuple[str, str, str]] = []
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
+            continue
+        meta, _, path = raw.partition(b"\t")
+        mode, kind, oid = meta.decode("utf-8", "replace").split(" ")
+        if kind == "blob":
+            entries.append((mode, oid, path.decode("utf-8", "surrogateescape")))
+    return entries
+
+
+def _write_blobs(root: Path, temp: Path, entries: list[tuple[str, str, str]]) -> bool:
+    """Escribe el contenido de cada blob, respetando symlinks y permisos."""
+    proc = subprocess.Popen(
+        ["git", "cat-file", "--batch"],  # noqa: S607 - git esta en el PATH
+        cwd=root,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    stdin = proc.stdin
+    stdout = proc.stdout
+    if stdin is None or stdout is None:
+        proc.kill()
+        return False
+    try:
+        for mode, oid, path in entries:
+            stdin.write(f"{oid}\n".encode())
+            stdin.flush()
+            header = stdout.readline().split()
+            if len(header) < 3:
+                return False
+            data = stdout.read(int(header[2]))
+            stdout.read(1)
+            target = temp / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if mode == "120000":
+                target.symlink_to(data.decode("utf-8", "surrogateescape"))
+            else:
+                target.write_bytes(data)
+                if mode == "100755":
+                    target.chmod(0o755)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        stdin.close()
+        proc.wait(timeout=30)
+
+
 def _ref_overlay(root: Path, ref: str) -> Path | None:
-    """Materializa un commit en un temporal, sin tocar el working tree."""
+    """Materializa un commit sin aplicar ``export-ignore`` ni otros filtros."""
     temp = Path(tempfile.mkdtemp(prefix="teacher-head-")).resolve()
     try:
-        _link_heavy(root, temp)
-        archive = subprocess.run(  # noqa: S603 - argumentos fijos, sin shell
-            ["git", "archive", "--format=tar", ref],  # noqa: S607 - git esta en el PATH
-            cwd=root,
-            capture_output=True,
-            timeout=120,
-            check=False,
-        )
-        if archive.returncode != 0:
+        entries = _head_entries(root, ref)
+        if entries is None or not _write_blobs(root, temp, entries):
             shutil.rmtree(temp, ignore_errors=True)
             return None
-        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as bundle:
-            bundle.extractall(temp, filter="data")
-    except (OSError, subprocess.SubprocessError, tarfile.TarError):
+        _link_heavy(root, temp)
+    except (OSError, subprocess.SubprocessError):
         shutil.rmtree(temp, ignore_errors=True)
         return None
     return temp
@@ -1048,8 +1098,11 @@ def routine_violations(project: Project, root: Path, language: str) -> list[qual
     return out
 
 
-TS_FUNCTION = re.compile(r"\bfunction\s+(\w+)\s*\(")
-TS_ARROW = re.compile(r"(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>")
+TS_FUNCTION = re.compile(r"\bfunction\s+(\w+)\s*(?:<[^>]*>)?\s*\(")
+TS_ARROW = re.compile(
+    r"(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?"
+    r"\([^)]*\)\s*(?::\s*[^=]+)?=>"
+)
 TS_METHOD = re.compile(
     r"(?m)^\s{2,}(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*"
     r"(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
@@ -1257,14 +1310,26 @@ def _missing_tests(project: Project, commands: list[NativeCommand]) -> str | Non
     return f"sin comando de tests ({' o '.join(required)})"
 
 
+PYTEST_COUNTS = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected)")
+
+
+def _pytest_counts(output: str) -> dict[str, int]:
+    """Conteos del resumen de pytest por resultado."""
+    return {kind: int(number) for number, kind in PYTEST_COUNTS.findall(output)}
+
+
 def _zero_pytest(output: str, code: int) -> str:
-    """pytest: sin recoleccion o todo omitido."""
+    """pytest: sin recoleccion, sin pases o solo fallos esperados."""
+    if code not in {0, 5}:
+        return ""
     if code == 5 or "no tests ran" in output:
         return "no recolecto tests"
-    passed = re.search(r"(\d+) passed", output)
-    skipped = re.search(r"(\d+) skipped", output)
-    if skipped and (passed is None or int(passed.group(1)) == 0):
-        return "todos los tests se omitieron"
+    counts = _pytest_counts(output)
+    failures = counts.get("failed", 0) + counts.get("error", 0) + counts.get("errors", 0)
+    if failures:
+        return "hubo tests fallidos"
+    if counts.get("passed", 0) == 0:
+        return "no aprobo ningun test"
     return ""
 
 
@@ -1288,13 +1353,17 @@ def _zero_cargo(output: str, _code: int) -> str:
 def _npm_report(output: str) -> tuple[int, int] | None:
     """(ejecutados, omitidos) de un reporte estructurado del runner."""
     jest = re.search(r"Tests:\s+(\d+) passed", output, re.IGNORECASE)
+    if jest and re.search(r"Test Suites:|Ran all test suites|Snapshots:|Time:", output):
+        skipped = re.search(r"(\d+) skipped", output)
+        return int(jest.group(1)), int(skipped.group(1)) if skipped else 0
     vitest = re.search(r"Tests\s+(\d+) passed", output)
+    if vitest and "Test Files" in output:
+        skipped = re.search(r"(\d+) skipped", output)
+        return int(vitest.group(1)), int(skipped.group(1)) if skipped else 0
     mocha = re.search(r"(\d+) passing", output)
-    primary = jest or vitest or mocha
-    if primary is not None:
-        ran = int(primary.group(1))
-        skipped = re.search(r"(\d+) skipped", output) or re.search(r"(\d+) pending", output)
-        return ran, int(skipped.group(1)) if skipped else 0
+    if mocha and re.search(r"\d+ms|failing|pending", output):
+        skipped = re.search(r"(\d+) pending", output)
+        return int(mocha.group(1)), int(skipped.group(1)) if skipped else 0
     node_spec = re.search(r"(?:ℹ|i)\s*pass\s+(\d+)", output)
     if node_spec:
         skipped = re.search(r"(?:ℹ|i)\s*skipped\s+(\d+)", output)
@@ -1563,8 +1632,17 @@ def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
         return Analysis(2, [], [], [], ["git no pudo materializar el indice"])
     try:
         deleted = _removed_paths(root, "--cached")
-        changed = {name for name in staged_files if (overlay / name).exists()}
-        changed |= dependent_sources(overlay, deleted)
+        added = git_files("diff", "--cached", "--name-only", "--diff-filter=ACMR", root=root) or []
+        missing = [name for name in added if not (overlay / name).exists()]
+        if missing:
+            return Analysis(
+                2,
+                [],
+                [],
+                [],
+                [f"faltan {len(missing)} ruta(s) del indice: {', '.join(missing[:3])}"],
+            )
+        changed = set(added) | dependent_sources(overlay, deleted)
         config = any(Path(name).name in CONFIG_NAMES for name in changed)
         scope = Scope(changed, deleted, config)
         return _analyze_tree(overlay, scope, config or not changed, verify)
@@ -1586,8 +1664,16 @@ def _base_analysis(root: Path, base: str, verify: bool = False) -> Analysis:
     try:
         # La existencia se comprueba en el arbol de HEAD: un archivo borrado o
         # cambiado en la copia local no altera la seleccion del commit.
-        changed = {path for path in found if (overlay / path).exists()}
-        changed |= dependent_sources(overlay, deleted)
+        missing = [path for path in found if not (overlay / path).exists()]
+        if missing:
+            return Analysis(
+                2,
+                [],
+                [],
+                [],
+                [f"faltan {len(missing)} ruta(s) del commit: {', '.join(missing[:3])}"],
+            )
+        changed = set(found) | dependent_sources(overlay, deleted)
         config = any(Path(item).name in CONFIG_NAMES for item in changed)
         scope = Scope(changed, deleted, config)
         return _analyze_tree(overlay, scope, config or not changed, verify)
