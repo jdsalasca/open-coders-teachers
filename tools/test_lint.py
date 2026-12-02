@@ -4059,6 +4059,14 @@ def test_review_outbox_por_camino() -> None:
             1,
             True,
         ),
+        "try": (
+            "python",
+            "f.py",
+            "def f():\n    try:\n        repo.save(x)\n    except Exception:\n"
+            "        log(e)\n    publisher.publish(event)\n",
+            1,
+            True,
+        ),
         "java condicional": (
             "java",
             "A.java",

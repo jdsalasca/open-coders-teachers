@@ -575,12 +575,14 @@ def _scan_if(stmt: ast.If, state: _EffectState, out: list[tuple[int, str]]) -> N
 
 
 def _scan_try(stmt: ast.Try, state: _EffectState, out: list[tuple[int, str]]) -> None:
-    """Recorre cada rama del try sin garantizar su salida."""
-    _scan_effects(stmt.body, state.copy(), out)
+    """Recorre cada rama del try: escritura posible, outbox no garantizado."""
+    body = state.copy()
+    _scan_effects(stmt.body, body, out)
     for handler in stmt.handlers:
         _scan_effects(handler.body, state.copy(), out)
     _scan_effects(stmt.orelse, state.copy(), out)
     _scan_effects(stmt.finalbody, state.copy(), out)
+    state.writes = state.writes or body.writes
 
 
 def _scan_loop(stmt: ast.stmt, state: _EffectState, out: list[tuple[int, str]]) -> None:
