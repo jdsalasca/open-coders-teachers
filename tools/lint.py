@@ -912,10 +912,7 @@ def finish_validate(args: argparse.Namespace, status: int, violations: list[Viol
             print("  El commit sigue; revisa el veredicto tecnico antes de continuar.")
         else:
             print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
-            hint = (
-                '  - Para continuar: --ignore <regla>[:motivo] o '
-                '--skip "motivo" en el commit'
-            )
+            hint = '  - Para continuar: --ignore <regla>[:motivo] o --skip "motivo" en el commit'
             print(hint)
     return report.exit_code
 
