@@ -27,6 +27,7 @@ from lintlib import (
     portable_quality,
     quality,
     refcheck,
+    review_quality,
     solid,
     strictness,
     test_quality,
@@ -171,39 +172,67 @@ def test_canario_go() -> None:
     check("argument-limit" in salida, "no reporto demasiados parametros")
 
 
+def _git_repo(base: Path) -> Path:
+    """Repo temporal con un archivo staged."""
+    repo = base / "repo"
+    repo.mkdir()
+    check(run(["git", "init", "-q"], cwd=repo).returncode == 0, "git init fallo")
+    check(run(["git", "config", "user.email", "t@t.t"], cwd=repo).returncode == 0)
+    check(run(["git", "config", "user.name", "t"], cwd=repo).returncode == 0)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    check(run(["git", "add", "-A"], cwd=repo).returncode == 0, "git add fallo")
+    return repo
+
+
 def test_skip_de_un_solo_uso() -> None:
     """El skip avisa, se consume una vez y queda en el log."""
-    original = (lint.SKIP_FILE, lint.SKIP_LOG)
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            lint.SKIP_FILE = Path(tmp) / "skip"
-            lint.SKIP_LOG = Path(tmp) / "log"
-            buffer = io.StringIO()
-            with contextlib.redirect_stdout(buffer):
-                lint.write_skip("prueba de skip")
-                check(lint.SKIP_FILE.exists(), "no se creo el marcador")
-                usado = lint.consume_skip()
-            check(usado, "el skip debia permitir el commit")
-            check(not lint.SKIP_FILE.exists(), "el marcador no se consumio")
-            check("Pide confirmacion" in buffer.getvalue(), "falto el aviso al humano")
-    finally:
-        lint.SKIP_FILE, lint.SKIP_LOG = original
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _git_repo(Path(tmp))
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = lint.write_skip("prueba de skip", repo)
+            reason = lint.consume_skip(repo)
+        check(code == 0, "no se creo el permiso")
+        check(reason == "prueba de skip", f"motivo inesperado: {reason}")
+        check(lint.consume_skip(repo) is None, "el permiso se uso dos veces")
+        check("Pide confirmacion" in buffer.getvalue(), "falto el aviso al humano")
 
 
 def test_skip_caducado() -> None:
     """Un skip viejo no permite el commit."""
-    original = (lint.SKIP_FILE, lint.SKIP_LOG, lint.SKIP_TTL)
+    original = lint.SKIP_TTL
     try:
+        lint.SKIP_TTL = -1
         with tempfile.TemporaryDirectory() as tmp:
-            lint.SKIP_FILE = Path(tmp) / "skip"
-            lint.SKIP_LOG = Path(tmp) / "log"
-            lint.SKIP_TTL = 0
+            repo = _git_repo(Path(tmp))
             with contextlib.redirect_stdout(io.StringIO()):
-                lint.write_skip("viejo")
-                usado = lint.consume_skip()
+                lint.write_skip("viejo", repo)
+                usado = lint.consume_skip(repo)
     finally:
-        lint.SKIP_FILE, lint.SKIP_LOG, lint.SKIP_TTL = original
-    check(not usado, "un skip caducado no debe pasar")
+        lint.SKIP_TTL = original
+    check(usado is None, "un skip caducado no debe pasar")
+
+
+def test_skip_ligado_al_arbol_staged() -> None:
+    """Si el arbol staged cambia, el permiso no aplica."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _git_repo(Path(tmp))
+        with contextlib.redirect_stdout(io.StringIO()):
+            lint.write_skip("ligado", repo)
+        (repo / "b.txt").write_text("b\n", encoding="utf-8")
+        check(run(["git", "add", "-A"], cwd=repo).returncode == 0, "git add fallo")
+        with contextlib.redirect_stdout(io.StringIO()):
+            usado = lint.consume_skip(repo)
+    check(usado is None, "un arbol distinto no debe consumir el skip")
+
+
+def test_skip_sin_motivo() -> None:
+    """Un motivo vacio no crea el permiso."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _git_repo(Path(tmp))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = lint.write_skip("   ", repo)
+    check(code == 2, "un motivo vacio debe rechazarse")
 
 
 def test_tamano_de_archivo() -> None:
@@ -3563,6 +3592,244 @@ def test_tests_touch_changes_suite_completa() -> None:
         )
         found = portable_quality._tests_touch_changes(project, root, {"pricing.py"})
         check(len(found) == 1 and found[0].rule == "test-sin-cambio", str(found))
+
+
+def test_review_exito_falso_despues_de_catch() -> None:
+    """El exito fuera del catch tambien es un exito falso; el arreglo queda limpio."""
+    defectuosos = {
+        "python": (
+            "f.py",
+            "def f():\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n    return True\n",
+        ),
+        "java": (
+            "A.java",
+            "class A {\n  boolean f() {\n    try { repo.save(x); } "
+            "catch (Exception e) { log(e); }\n    return true;\n  }\n}\n",
+        ),
+        "typescript": (
+            "a.ts",
+            "function f() {\n  try { repo.save(x); } catch (e) { log(e); }\n  return true;\n}\n",
+        ),
+        "go": (
+            "a.go",
+            "func f() error {\n    if err := repo.Save(x); err != nil {\n"
+            "        log(err)\n    }\n    return nil\n}\n",
+        ),
+        "rust": ("a.rs", "match r { Err(e) => { log(e); Ok(()) }, Ok(v) => Ok(v) }"),
+    }
+    correctos = {
+        "python": (
+            "f.py",
+            "def f():\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n        raise\n",
+        ),
+        "java": (
+            "A.java",
+            "class A {\n  boolean f() {\n    try { repo.save(x); } "
+            "catch (Exception e) { log(e); return false; }\n    return true;\n  }\n}\n",
+        ),
+        "typescript": (
+            "a.ts",
+            "function f() {\n  try { repo.save(x); } catch (e) { log(e); return false; }\n"
+            "  return true;\n}\n",
+        ),
+        "go": (
+            "a.go",
+            "func f() error {\n    if err := repo.Save(x); err != nil {\n"
+            '        return fmt.Errorf("guardar: %w", err)\n    }\n    return nil\n}\n',
+        ),
+        "rust": ("a.rs", "match r { Err(e) => Err(e), Ok(v) => Ok(v) }"),
+    }
+    for language, (name, text) in defectuosos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / name).write_text(text, encoding="utf-8")
+            found = review_quality.analyze(root, language)
+        check(any(v.rule == "exito-falso" for v in found), f"{language}: {found}")
+    for language, (name, text) in correctos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / name).write_text(text, encoding="utf-8")
+            found = review_quality.analyze(root, language)
+        check(not any(v.rule == "exito-falso" for v in found), f"{language}: {found}")
+
+
+def test_review_outbox_ligado_al_evento() -> None:
+    """Un outbox con el evento cubre; una variable homonima o un comentario no."""
+    casos = {
+        "variable suelta": (
+            "f.py",
+            "def f():\n    outbox = object()\n    repo.save(x)\n    publisher.publish(event)\n",
+            1,
+        ),
+        "evento distinto": (
+            "f.py",
+            "def f():\n    repo.save(x)\n    outbox.save(other)\n    publisher.publish(event)\n",
+            1,
+        ),
+        "outbox correcto": (
+            "f.py",
+            "def f():\n    repo.save(x)\n    outbox.save(event)\n    publisher.publish(event)\n",
+            0,
+        ),
+        "metodos separados": (
+            "A.java",
+            "class A {\n  void guardar() { repo.save(x); }\n"
+            "  void publicar() { publisher.publish(e); }\n}\n",
+            0,
+        ),
+        "comentario": (
+            "A.java",
+            "class A {\n  void f() { repo.save(x); /* outbox */ publisher.publish(e); }\n}\n",
+            1,
+        ),
+    }
+    for name, (file_name, text, esperado) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / file_name).write_text(text, encoding="utf-8")
+            found = review_quality.analyze(root, "python" if file_name.endswith(".py") else "java")
+        reglas = [v for v in found if v.rule == "escritura-sin-outbox"]
+        check(len(reglas) == esperado, f"{name}: {[(v.rule, v.line) for v in found]}")
+
+
+def test_review_findfirst_por_test() -> None:
+    """La cardinalidad de otro test no cubre el findFirst de este test."""
+    defectuoso = """class ATest {
+  @Test void nuevo() { Item i = items.findFirst(); }
+  @Test void otro() { assertEquals(1, other.size()); }
+}
+"""
+    correcto = """class ATest {
+  @Test void nuevo() { Item i = items.findFirst(); assertEquals(1, items.size()); }
+}
+"""
+    for text, esperado in ((defectuoso, 1), (correcto, 0)):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ATest.java").write_text(text, encoding="utf-8")
+            found = review_quality.analyze(root, "java")
+        reglas = [v for v in found if v.rule == "assert-findfirst"]
+        check(len(reglas) == esperado, f"{esperado}: {[(v.rule, v.line) for v in found]}")
+
+
+def test_review_serializacion_por_variable() -> None:
+    """Serializar a variable y parsearla se reporta como sugerencia."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "f.py").write_text(
+            "def f(x):\n    data = json.dumps(x)\n    return json.loads(data)\n",
+            encoding="utf-8",
+        )
+        found = review_quality.analyze(root, "python")
+    check(any(v.rule == "serializacion-variable" for v in found), str(found))
+    check(all(not v.blocking for v in found if v.rule == "serializacion-variable"), str(found))
+
+
+def test_review_asserts_debiles() -> None:
+    """Subcadenas numericas y findFirst sin cardinalidad se reportan."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "tests").mkdir()
+        (root / "tests" / "test_a.py").write_text(
+            'def test_a():\n    assert "25" in mensaje\n    assert "140" in mensaje\n',
+            encoding="utf-8",
+        )
+        (root / "a.test.ts").write_text(
+            'it("a", () => { const x = items.findFirst(); });\n', encoding="utf-8"
+        )
+        found = review_quality.analyze(root, "python") + review_quality.analyze(root, "typescript")
+    reglas = {v.rule for v in found}
+    check("assert-subcadena" in reglas, str(reglas))
+    check("assert-findfirst" in reglas, str(reglas))
+
+
+def test_review_evidencia_en_hallazgos() -> None:
+    """Cada hallazgo bloqueante lleva entrada, condicion, resultado y prueba."""
+    text = """def f():
+    try:
+        repo.save(x)
+    except Exception as e:
+        log(e)
+    return True
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "f.py").write_text(text, encoding="utf-8")
+        found = review_quality.analyze(root, "python")
+    hallazgo = next(v for v in found if v.rule == "exito-falso")
+    etiquetas = {label for label, _ in hallazgo.evidence}
+    check(hallazgo.blocking, "el exito falso debe bloquear")
+    check(
+        {"entrada", "condicion", "actual", "esperado", "impacto", "prueba"} <= etiquetas,
+        str(etiquetas),
+    )
+
+
+def test_review_profundo_es_on_demand() -> None:
+    """La fuente ambigua solo aparece con --review y es una sugerencia."""
+    text = """class A {
+  void f(Request request, Persisted persisted) {
+    request.getSiteId();
+    persisted.getSiteId();
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "A.java").write_text(text, encoding="utf-8")
+        normal = review_quality.analyze(root, "java")
+        profundo = review_quality.analyze(root, "java", deep=True)
+    check(not any(v.rule == "fuente-ambigua" for v in normal), str(normal))
+    sugerencia = next(v for v in profundo if v.rule == "fuente-ambigua")
+    check(not sugerencia.blocking, "una senal sola no debe bloquear")
+
+
+def test_hook_es_consultivo_y_conserva_el_hallazgo() -> None:
+    """El hook permite el commit pero muestra el veredicto y el hallazgo."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "proj"
+        (repo / "src" / "main" / "java" / "app").mkdir(parents=True)
+        (repo / "pom.xml").write_text(
+            "<project><modelVersion>4.0.0</modelVersion>"
+            "<groupId>x</groupId><artifactId>x</artifactId><version>1</version></project>",
+            encoding="utf-8",
+        )
+        (repo / "src" / "main" / "java" / "app" / "A.java").write_text(
+            "package app;\nclass A {\n  boolean f() {\n"
+            "    try { repo.save(x); } catch (Exception e) { log(e); }\n"
+            "    return true;\n  }\n}\n",
+            encoding="utf-8",
+        )
+        check(run(["git", "init", "-q"], cwd=repo).returncode == 0, "git init fallo")
+        check(run(["git", "config", "user.email", "t@t.t"], cwd=repo).returncode == 0)
+        check(run(["git", "config", "user.name", "t"], cwd=repo).returncode == 0)
+        check(run(["git", "add", "-A"], cwd=repo).returncode == 0, "git add fallo")
+        cmd = [sys.executable, str(lint.ROOT / "tools" / "lint.py")]
+        manual = subprocess.run(  # noqa: S603 - argv fijo de los tests
+            [*cmd, "--project", str(repo), "--validate", "--staged", "--json"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        hook = subprocess.run(  # noqa: S603 - argv fijo de los tests
+            [*cmd, "--project", str(repo), "--hook", "--staged", "--json"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    check(manual.returncode == 1, f"manual: {manual.returncode} {manual.stdout[-300:]}")
+    check(hook.returncode == 0, f"hook: {hook.returncode} {hook.stdout[-300:]}")
+    payload = json.loads(hook.stdout)
+    check(payload["technical_verdict"] == "bloqueado", str(payload["technical_verdict"]))
+    check(payload["hook_decision"] == "permitir", str(payload["hook_decision"]))
+    check(
+        any(item["rule"] == "exito-falso" for item in payload["violations"]),
+        str([item["rule"] for item in payload["violations"]]),
+    )
 
 
 if __name__ == "__main__":

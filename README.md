@@ -54,7 +54,8 @@ extensión, y ejecuta lo que corresponda:
 | `python tools/lint.py --staged` | solo lo que está en el índice (lo usa el hook) |
 | `python tools/lint.py --audit` | vulnerabilidades conocidas en dependencias |
 | `python tools/lint.py --security` | secretos, patrones inseguros y dependencias |
-| `python tools/lint.py --skip "motivo"` | permite el próximo commit sin linters (un solo uso) |
+| `python tools/lint.py --hook --staged` | hook consultivo: informa hallazgos y permite el commit |
+| `python tools/lint.py --skip "motivo"` | permite el commit y omite build/tests (un solo uso) |
 | `python tools/lint.py --fix --unsafe` | arreglos que pueden cambiar comportamiento |
 | `python tools/lint.py --project <ruta>` | audita un proyecto externo (manifiesto) |
 | `python tools/lint.py --project <ruta> --validate` | reporte externo por archivo y aspecto |
@@ -219,15 +220,20 @@ El hook global (`~/.config/git/hooks/pre-commit`) aplica el gate a los proyectos
 bajo `~/Documents/meli_projects` que no traen su propio `tools/lint.py`:
 
 ```bash
-python tools/lint.py --validate --staged --project <repo>
+python tools/lint.py --hook --staged --verify --project <repo>
 ```
 
-Corre con timeout de 180 s para que un linter colgado no bloquee el commit. Para
-un caso justificado, el escape es de un solo uso y queda avisado:
+Corre con timeout de 240 s y es **consultivo**: muestra el veredicto técnico y
+permite el commit. Si un linter se cuelga, avisa y sigue. Para omitir build y
+tests dejando constancia, el escape es de un solo uso y queda avisado:
 
 ```bash
-echo "motivo" > .git/teachers-skip && git commit ...
+python tools/lint.py --skip "motivo" --project <repo>
+git commit ...
 ```
+
+El skip se liga al árbol staged, caduca en 10 minutos y el análisis estático se
+ejecuta igual. Si el árbol cambió, corre la revisión normal.
 
 ## Testing y TDD
 
@@ -600,9 +606,10 @@ python tools/lint.py --skip "motivo concreto"
 git commit -m "..."    # pasa una vez, con aviso no bloqueante
 ```
 
-El permiso caduca en 10 minutos, es de un solo uso y queda en
-`.git/lint-skip.log`. El aviso recuerda explícitamente que hay que pedir
-confirmación humana antes de hacerlo.
+El análisis estático se ejecuta igual: el skip solo omite build y tests. El
+permiso caduca en 10 minutos, es de un solo uso, se liga al árbol staged y queda
+en el `lint-skip.log` del directorio git efectivo. El aviso recuerda
+explícitamente que hay que pedir confirmación humana antes de hacerlo.
 
 ## Patrones de diseño
 

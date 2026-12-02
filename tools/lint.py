@@ -4,7 +4,8 @@ uso:
   python tools/lint.py             # todo el repo
   python tools/lint.py --fix       # arregla y vuelve a revisar
   python tools/lint.py --fix --unsafe   # incluye arreglos que cambian comportamiento
-  python tools/lint.py --staged    # solo lo que esta en el indice (hook)
+  python tools/lint.py --staged    # solo lo que esta en el indice
+  python tools/lint.py --hook --staged  # hook consultivo: informa y permite
   python tools/lint.py --base develop   # solo lo que difiere de develop (merge-base)
   python tools/lint.py --changed main   # alias de --base
   python tools/lint.py <ruta> --validate  # violaciones por archivo y aspecto
@@ -12,7 +13,7 @@ uso:
   python tools/lint.py <ruta> --validate --fix   # arregla lo determinista y reporta
   python tools/lint.py --audit     # vulnerabilidades en dependencias
   python tools/lint.py --security  # secretos, patrones inseguros y dependencias
-  python tools/lint.py --skip "motivo"  # permite el proximo commit sin linters
+  python tools/lint.py --skip "motivo"  # permite el proximo commit mostrando hallazgos
   python tools/lint.py a.py b.ts   # archivos concretos
 
 Sale 0 si todo pasa, 1 si hay problemas, 2 si falta una herramienta.
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -38,6 +40,7 @@ from lintlib import (
     common,
     java_quality,
     portable_quality,
+    review_quality,
     test_quality,
 )
 from lintlib.audit import (  # noqa: F401 - reexportado para tests y CLI
@@ -128,43 +131,125 @@ if hasattr(sys.stdout, "reconfigure"):
 
 
 def skip_warning(reason: str, origin: str) -> None:
-    """Aviso no bloqueante cuando se omite el pre-commit a proposito."""
-    print(f"\n[AVISO] Pre-commit omitido por {origin}.")
+    """Aviso cuando se omite la verificacion nativa a proposito."""
+    print(f"\n[AVISO] Commit con {origin}.")
     print(f"  Motivo declarado: {reason}")
     print("  Esto NO es una aprobacion.")
+    print("  El analisis estatico se ejecuta igual; build y tests se omiten.")
     print("  Pide confirmacion del skip al humano, dile lo que vas a permitir")
     print("  y el porque antes de hacerlo.")
 
 
-def write_skip(reason: str) -> int:
-    """Deja un permiso de un solo uso para el proximo commit."""
-    if not (ROOT / ".git").is_dir():
+def _git_output(root: Path, *args: str) -> str | None:
+    """Salida de git, o None si el comando falla."""
+    proc = subprocess.run(  # noqa: S603 - git esta en el PATH
+        ["git", *args],  # noqa: S607 - git esta en el PATH
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def _effective_git_dir(root: Path) -> Path | None:
+    """Directorio git efectivo del worktree."""
+    found = _git_output(root, "rev-parse", "--absolute-git-dir")
+    return Path(found) if found else None
+
+
+def write_skip(reason: str, root: Path | None = None) -> int:
+    """Deja un permiso de un solo uso ligado al arbol staged."""
+    text = reason.strip()
+    if not text:
+        print("[X] --skip necesita un motivo no vacio.")
+        return 2
+    base = (root or ROOT).resolve()
+    git_dir = _effective_git_dir(base)
+    if git_dir is None:
         print("[X] No es un repositorio git.")
         return 2
-    SKIP_FILE.write_text(json.dumps({"reason": reason, "created": time.time()}), encoding="utf-8")
-    skip_warning(reason, "--skip")
-    print("\n  El proximo `git commit` no ejecuta linters (un solo uso, 10 minutos).")
+    tree = _git_output(base, "write-tree")
+    if tree is None:
+        print("[X] No pude leer el arbol staged para ligar el skip.")
+        return 2
+    path = git_dir / "lint-skip"
+    path.write_text(
+        json.dumps({"reason": text, "created": time.time(), "tree": tree}),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    skip_warning(text, "--skip")
+    print("\n  El proximo `git commit` corre el analisis estatico y omite build/tests.")
+    print("  Un solo uso, 10 minutos, ligado al arbol staged.")
     return 0
 
 
-def consume_skip() -> bool:
-    """Consume el permiso si existe y no caduco. True = commit permitido."""
-    if not SKIP_FILE.exists():
-        return False
+def consume_skip(root: Path | None = None) -> str | None:
+    """Consume el permiso si sigue vigente y el arbol staged no cambio."""
+    base = (root or ROOT).resolve()
+    git_dir = _effective_git_dir(base)
+    if git_dir is None:
+        return None
+    path = git_dir / "lint-skip"
+    if not path.exists():
+        return None
+    consumed = path.with_name(f"lint-skip.{os.getpid()}.used")
     try:
-        data = json.loads(SKIP_FILE.read_text(encoding="utf-8"))
+        os.replace(path, consumed)
+    except OSError:
+        return None
+    try:
+        data = json.loads(consumed.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         data = {}
-    SKIP_FILE.unlink(missing_ok=True)
-    if time.time() - float(data.get("created", 0)) > SKIP_TTL:
-        print("\n[AVISO] El skip caduco; se ejecutan los linters igual.")
-        return False
-    reason = str(data.get("reason", "sin motivo declarado"))
-    with SKIP_LOG.open("a", encoding="utf-8") as log:
-        log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{reason}\n")
-    skip_warning(reason, "--skip")
-    print("\n  Commit permitido sin linters. Queda en .git/lint-skip.log")
-    return True
+    finally:
+        consumed.unlink(missing_ok=True)
+    reason = str(data.get("reason", "")).strip()
+    expired = time.time() - float(data.get("created", 0)) > SKIP_TTL
+    tree = _git_output(base, "write-tree")
+    if expired:
+        print("\n[AVISO] El skip caduco; se ejecuta la revision normal.")
+    elif tree is None or data.get("tree") != tree:
+        print("\n[AVISO] El arbol staged cambio desde --skip; se ejecuta la revision normal.")
+    elif not reason:
+        print("\n[AVISO] El skip no tiene motivo; se ejecuta la revision normal.")
+    else:
+        with (git_dir / "lint-skip.log").open("a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{reason}\n")
+        return reason
+    return None
+
+
+def _verdict_name(status: int) -> str:
+    """Nombre estable del veredicto tecnico."""
+    return {0: "aprobado", 1: "bloqueado"}.get(status, "incompleto")
+
+
+def print_skip_banner(reason: str, args: argparse.Namespace, status: int) -> None:
+    """Separa el veredicto tecnico de la decision consultiva del hook."""
+    print("\nTeacher · commit permitido · hay un riesgo de comportamiento")
+    print(f"  --skip aplicado: {reason}")
+    print("  Checks omitidos: build y tests nativos.")
+    print("  Analisis estatico ejecutado sobre el indice.")
+    print(f"  Veredicto tecnico: {_verdict_name(status)} (exit {status})")
+    print("  Decision del hook: permitir (modo consultivo)")
+    command = "python tools/lint.py --validate --staged --verify"
+    if args.project:
+        command = f"python tools/lint.py --project {args.project} --validate --staged --verify"
+    print(f"  Para completar la verificacion: {command}")
+
+
+def print_hook_banner(status: int) -> None:
+    """Aviso del modo consultivo del hook."""
+    verdict = _verdict_name(status)
+    print(f"\nTeacher · commit permitido · veredicto tecnico: {verdict}")
+    if status == 0:
+        print("  Sin hallazgos en el analisis.")
+    else:
+        print("  Hay hallazgos o verificacion incompleta; revisalos antes de seguir.")
+    print("  Decision del hook: permitir (modo consultivo)")
 
 
 def go_cover(cmd: Command, lang: Lang) -> tuple[int | None, str]:
@@ -432,7 +517,7 @@ def abstraction_violations(lang: Lang) -> list[Violation]:
     return abstractions.analyze(ROOT / lang.folder, lang.name, lang.folder)
 
 
-def engine_violations(lang: Lang, root: Path | None = None) -> list[Violation]:
+def engine_violations(lang: Lang, root: Path | None = None, deep: bool = False) -> list[Violation]:
     """Analisis estructural propio: capas, tests y reglas del gate por lenguaje.
 
     Corre en todos los modos, incluido ``--fast``: mira archivos, no herramientas.
@@ -443,9 +528,11 @@ def engine_violations(lang: Lang, root: Path | None = None) -> list[Violation]:
     found: list[Violation] = []
     if lang.name == "java":
         found.extend(java_quality.analyze(folder))
+        found.extend(review_quality.analyze(folder, "java", deep))
     elif language in {"python", "go", "typescript", "rust"}:
         found.extend(architecture.analyze(folder, language))
         found.extend(test_quality.analyze(folder, language))
+        found.extend(review_quality.analyze(folder, language, deep))
     return [replace(violation, path=f"{lang.folder}/{violation.path}") for violation in found]
 
 
@@ -488,22 +575,22 @@ def overlay_scope(args: argparse.Namespace) -> tuple[Path, set[str]] | None:
     return (overlay, set(paths)) if overlay else None
 
 
-def worktree_engine(by_lang: dict[str, list[str]]) -> list[Violation]:
+def worktree_engine(by_lang: dict[str, list[str]], deep: bool = False) -> list[Violation]:
     """Reglas estructurales sobre la copia de trabajo (sin overlay)."""
     out: list[Violation] = []
     for lang in LANGS:
         if lang.name in by_lang:
-            out.extend(engine_violations(lang))
+            out.extend(engine_violations(lang, deep=deep))
     return out
 
 
-def overlay_engine(overlay: Path, paths: set[str]) -> list[Violation]:
+def overlay_engine(overlay: Path, paths: set[str], deep: bool = False) -> list[Violation]:
     """Reglas estructurales sobre el arbol del indice o del commit."""
     langs = languages_of(sorted(paths))
     out: list[Violation] = []
     for lang in LANGS:
         if lang.name in langs:
-            out.extend(engine_violations(lang, overlay))
+            out.extend(engine_violations(lang, overlay, deep))
     return [
         violation for violation in out if violation.path in paths or violation.rule == "sin-tests"
     ]
@@ -662,12 +749,22 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="ejecuta tests y build declarados por el proyecto externo",
     )
-    group.add_argument(
+    parser.add_argument(
+        "--review",
+        action="store_true",
+        help="activa las reglas profundas de revisión (estado y fuentes)",
+    )
+    parser.add_argument(
+        "--hook",
+        action="store_true",
+        help="modo consultivo del hook: informa hallazgos y no bloquea el commit",
+    )
+    parser.add_argument(
         "--skip",
         nargs="?",
-        const="sin motivo declarado",
+        const="",
         metavar="MOTIVO",
-        help="permite el proximo commit sin linters (de un solo uso)",
+        help="permite el proximo commit mostrando los hallazgos (un solo uso)",
     )
     return parser.parse_args()
 
@@ -683,20 +780,25 @@ def dirty_count() -> int:
     return len([line for line in proc.stdout.splitlines() if line.strip()])
 
 
-def emit_json(status: int, banned: list[str], records: list[dict[str, object]]) -> int:
+def emit_json(
+    status: int,
+    banned: list[str],
+    records: list[dict[str, object]],
+    hook: bool = False,
+) -> int:
     """Imprime el resumen estructurado y devuelve el estado."""
-    print(
-        json.dumps(
-            {
-                "ok": status == 0,
-                "status": status,
-                "banned": banned,
-                "languages": records,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    payload: dict[str, object] = {
+        "ok": status == 0,
+        "status": status,
+        "banned": banned,
+        "languages": records,
+    }
+    if hook:
+        payload["technical_verdict"] = _verdict_name(status)
+        payload["technical_exit_code"] = status
+        payload["hook_decision"] = "permitir"
+        payload["hook_mode"] = "consultivo"
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return status
 
 
@@ -923,7 +1025,7 @@ def lint_all(
         scope = overlay_paths or (set(files) if base_ref(args) else None)
         return finish_repo_validate(args, status, violations, scope)
     if args.json:
-        return emit_json(status, banned, records)
+        return emit_json(status, banned, records, args.hook)
     return finish(status)
 
 
@@ -963,6 +1065,9 @@ def external_mode(args: argparse.Namespace) -> int | None:
                     ignore=tuple(args.ignore or ()),
                     staged=args.staged,
                     verify=args.verify,
+                    deep=args.review,
+                    hook=args.hook,
+                    skip_reason=getattr(args, "skip_reason", None),
                 ),
                 args.json,
             )
@@ -1340,6 +1445,18 @@ def validate(args: argparse.Namespace) -> str | None:
             "--project no se combina con --audit ni --security",
         ),
         (
+            args.hook and not args.staged,
+            "--hook requiere --staged",
+        ),
+        (
+            args.hook and (args.fix or args.unsafe),
+            "--hook no arregla archivos: usa --staged --fix sin --hook",
+        ),
+        (
+            args.hook and args.skip is not None,
+            "--skip se escribe antes del commit y no se combina con --hook",
+        ),
+        (
             args.fast
             and (
                 args.audit
@@ -1356,7 +1473,7 @@ def validate(args: argparse.Namespace) -> str | None:
                 args.audit
                 or args.security
                 or args.mutation
-                or (args.project and not (args.validate or base or args.verify))
+                or (args.project and not (args.validate or base or args.verify or args.hook))
                 or args.skip is not None
             ),
             "--json solo aplica al modo normal (sin --audit, --security, --project ni --skip)",
@@ -1377,7 +1494,7 @@ def run_mode(args: argparse.Namespace) -> int:
     """Ejecuta el modo normal, externo o de proyecto."""
     base = base_ref(args)
     if args.project:
-        if args.validate or base or args.verify:
+        if args.validate or base or args.verify or args.staged or args.hook:
             return portable_validate(
                 Path(args.project),
                 ValidateOptions(
@@ -1386,6 +1503,9 @@ def run_mode(args: argparse.Namespace) -> int:
                     ignore=tuple(args.ignore or ()),
                     staged=args.staged,
                     verify=args.verify,
+                    deep=args.review,
+                    hook=args.hook,
+                    skip_reason=getattr(args, "skip_reason", None),
                 ),
                 args.json,
             )
@@ -1403,11 +1523,24 @@ def main() -> int:
     if error:
         print(f"[X] {error}")
         return 2
+    project = Path(args.project) if args.project else None
     if args.skip is not None:
-        return write_skip(args.skip)
-    if args.staged and consume_skip():
+        return write_skip(args.skip, project)
+    skip_reason = consume_skip(project) if args.staged else None
+    if skip_reason:
+        # El analisis estatico sigue; solo se omite la verificacion nativa.
+        args.verify = False
+    args.skip_reason = skip_reason
+    status = run_mode(args)
+    if skip_reason:
+        if not args.json:
+            print_skip_banner(skip_reason, args, status)
         return 0
-    return run_mode(args)
+    if args.hook:
+        if not args.json:
+            print_hook_banner(status)
+        return 0
+    return status
 
 
 if __name__ == "__main__":

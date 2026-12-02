@@ -21,16 +21,16 @@ python tools/lint.py --project <ruta> --base develop --validate  # externo, diff
 python tools/lint.py --project <ruta> --base develop --validate --json
 python tools/lint.py --mutation  # mutation testing (Stryker)
 python tools/lint.py --fast <archivo>  # un archivo, sin tests ni capas
-python tools/lint.py --skip "motivo"  # permite el próximo commit sin linters
+python tools/lint.py --skip "motivo"  # permite el commit y omite build/tests
 python tools/lint.py <carpeta>   # revisa una carpeta (ej. React-teacher)
 python tools/lint.py <archivos>  # revisa solo esos archivos
 ```
 
-Sale con código 1 si quedan problemas. El hook de git corre lo mismo sobre lo
-que está en stage: **un commit con violaciones se rechaza** y devuelve el
-reporte. CI (`.github/workflows/ci.yml`) corre lo mismo en cada push a `main`
-y en cada pull request. El gate también pasa `ruff` sobre `tools/` y
-`actionlint` sobre `.github/workflows/`; si falta `actionlint`, devuelve `2`.
+Sale con código 1 si quedan problemas. El hook de git corre `--hook --staged`:
+**informa el veredicto y permite el commit**, porque el hook es consultivo. La
+validación manual y CI (`.github/workflows/ci.yml`) conservan los códigos 1 y 2.
+El gate también pasa `ruff` sobre `tools/` y `actionlint` sobre
+`.github/workflows/`; si falta `actionlint`, devuelve `2`.
 
 ## Reporte por archivo
 
@@ -211,6 +211,11 @@ revisión:
   no asumas que el fallback conserva la intención.
 - Los tests afirman valores, límites o efectos exactos; una subcadena o un
   resultado fabricado no prueban el contrato.
+- El contrato también se ejecuta: `review_quality` detecta éxito falso aunque el
+  `return` esté fuera del `catch`, exige que el outbox contenga el evento
+  publicado y afirma la cardinalidad de `findFirst` en el mismo test.
+- `--hook` es consultivo: informa el veredicto y permite el commit. La
+  validación manual y CI conservan sus códigos de salida.
 
 ## Patrones y ADR
 
@@ -234,20 +239,23 @@ no se pudo verificar, **no lo reportes como limpio**: dilo.
 Si un commit es urgente y el linter está bloqueando por algo que no puedes
 arreglar en ese momento:
 
-1. **Pide confirmación al humano antes de hacerlo.** Explícale qué reglas vas a
-   permitir, qué archivos entran y por qué no puedes corregirlos ahora.
+1. **Pide confirmación al humano antes de hacerlo.** Explícale qué checks vas a
+   omitir, qué archivos entran y por qué no puedes corregirlos ahora.
 2. Solo con su aprobación explícita:
 
 ```powershell
 python tools/lint.py --skip "motivo concreto del skip"
-git commit -m "..."        # el hook muestra el aviso y deja pasar ESTE commit
+git commit -m "..."        # el hook muestra los hallazgos y deja pasar ESTE commit
 ```
 
-El permiso es de **un solo uso**, caduca en 10 minutos y queda registrado en
-`.git/lint-skip.log`. El aviso que imprime el hook es no bloqueante y dice:
-*"Pide confirmación del skip al humano, dile lo que vas a permitir y el porqué
-antes de hacerlo."* No es una autorización retroactiva: si el agente lo usó sin
-preguntar, el commit se revisa y se corrige igual.
+El análisis estático se ejecuta igual: el skip solo omite build y tests. El
+permiso es de **un solo uso**, caduca en 10 minutos, está ligado al árbol staged
+y queda registrado en el `lint-skip.log` del directorio git efectivo. Si el
+árbol cambió o el permiso venció, corre la revisión normal. El aviso que imprime
+el hook es no bloqueante y dice: *"Pide confirmación del skip al humano, dile lo
+que vas a permitir y el porqué antes de hacerlo."* No es una autorización
+retroactiva: si el agente lo usó sin preguntar, el commit se revisa y se corrige
+igual.
 
 ## TDD: primero el test
 

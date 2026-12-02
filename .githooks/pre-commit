@@ -1,6 +1,6 @@
 #!/bin/sh
-# Rechaza el commit si lo staged no pasa los linters del lenguaje.
+# Informa hallazgos del gate; el commit sigue (modo consultivo).
 if command -v python3 >/dev/null 2>&1; then
-  exec python3 tools/lint.py --staged
+  exec python3 tools/lint.py --hook --staged
 fi
-exec python tools/lint.py --staged
+exec python tools/lint.py --hook --staged

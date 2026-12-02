@@ -21,6 +21,7 @@ from lintlib import (
     java_quality,
     quality,
     refcheck,
+    review_quality,
     test_quality,
     ts_quality,
 )
@@ -560,16 +561,19 @@ def project_violations(
 
 
 def validate_project(
-    project: Project, root: Path, fix: bool
+    project: Project, root: Path, fix: bool, deep: bool = False
 ) -> tuple[int, list[quality.Violation], list[str]]:
     """Valida un proyecto y devuelve estado, violaciones y avisos."""
     status, _ = portable_size(project)
     violations = size_violations(project, root) if status else []
     project_status, found = project_violations(project, root, fix)
     fmt_status, formatted = formatter_violations(project, root, fix)
+    prefix = project_prefix(project, root)
+    reviews = review_quality.analyze(project.folder, project.kind, deep)
+    review_status = 1 if any(item.blocking for item in reviews) else 0
     return (
-        max(status, project_status, fmt_status),
-        [*violations, *found, *formatted],
+        max(status, project_status, fmt_status, review_status),
+        [*violations, *found, *formatted, *prefixed(reviews, prefix)],
         project_warnings(project, root),
     )
 
@@ -951,7 +955,7 @@ def _check(
 
 
 def collect(
-    projects: list[Project], root: Path, fix: bool
+    projects: list[Project], root: Path, fix: bool, deep: bool = False
 ) -> tuple[int, list[quality.Violation], list[str], list[quality.Check]]:
     """Valida todos los proyectos y acumula estado, hallazgos, avisos y checks."""
     status = 0
@@ -959,7 +963,7 @@ def collect(
     warnings: list[str] = []
     checks: list[quality.Check] = []
     for project in projects:
-        project_status, found, project_warnings_found = validate_project(project, root, fix)
+        project_status, found, project_warnings_found = validate_project(project, root, fix, deep)
         status = max(status, project_status)
         violations.extend(found)
         warnings.extend(project_warnings_found)
@@ -1324,6 +1328,13 @@ def _rust_commands(folder: Path) -> list[NativeCommand]:
     ]
 
 
+def _godot_commands(folder: Path) -> list[NativeCommand]:
+    """Carga headless del proyecto; si falta el binario queda sin verificar."""
+    del folder
+    binary = "godot" if shutil.which("godot") else "godot4"
+    return [NativeCommand("godot headless", (binary, "--headless", "--quit"))]
+
+
 def _java_commands(folder: Path) -> list[NativeCommand]:
     """Tests de Maven o Gradle segun el manifiesto."""
     out: list[NativeCommand] = []
@@ -1340,6 +1351,7 @@ NATIVE_COMMANDS = {
     "go": _go_commands,
     "rust": _rust_commands,
     "java": _java_commands,
+    "godot": _godot_commands,
 }
 
 
@@ -1748,6 +1760,7 @@ class Scope:
     changed: set[str]
     deleted: list[str]
     config: bool = False
+    deep: bool = False
 
 
 def _projects_touching(projects: list[Project], root: Path, removed: list[str]) -> list[Project]:
@@ -1858,6 +1871,21 @@ def _verification_note(verify: bool) -> quality.Check:
     return quality.Check("verificacion", "omitida", "usa --verify para tests y build")
 
 
+def _relative_paths(violations: list[quality.Violation], root: Path) -> list[quality.Violation]:
+    """Quita el prefijo absoluto del overlay de las rutas del reporte."""
+    absolute = root.as_posix().rstrip("/")
+    prefixes = (absolute + "/", absolute.lstrip("/") + "/")
+    out: list[quality.Violation] = []
+    for violation in violations:
+        path = violation.path
+        for prefix in prefixes:
+            if path.startswith(prefix):
+                path = path[len(prefix) :]
+                break
+        out.append(replace(violation, path=path))
+    return out
+
+
 def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False) -> Analysis:
     """Analiza un arbol materializado (indice o commit) y limita al diff."""
     projects = discover(overlay)
@@ -1873,8 +1901,9 @@ def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False)
     scoped = _merge_projects(scoped, _projects_touching(projects, overlay, scope.deleted))
     if not scoped:
         return Analysis(0, [], [], [], [])
-    status, violations, warnings, checks = collect(scoped, overlay, False)
+    status, violations, warnings, checks = collect(scoped, overlay, False, scope.deep)
     violations.extend(refcheck.broken_references(overlay, scope.deleted))
+    violations = _relative_paths(violations, overlay)
     if not scope.config:
         violations = [
             violation
@@ -1890,7 +1919,7 @@ def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False)
         violations.extend(found)
         checks.extend(verify_checks)
     unverified = _unverified(checks) + (verify_unverified if verify else [])
-    if violations:
+    if any(violation.blocking for violation in violations):
         status = 1
     elif status != 0 or unverified:
         status = 2
@@ -1931,11 +1960,11 @@ def _with_dependency_note(analysis: Analysis, root: Path, verify: bool) -> Analy
     if not verify or not _heavy_dirs(root):
         return analysis
     note = "dependencias locales excluidas: resuelvelas desde el lockfile en un entorno aislado"
-    status = 1 if analysis.violations else 2
+    status = 1 if any(item.blocking for item in analysis.violations) else 2
     return replace(analysis, status=status, unverified=[*analysis.unverified, note])
 
 
-def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
+def _staged_analysis(root: Path, verify: bool = False, deep: bool = False) -> Analysis:
     """Analiza el contenido del indice, no el working tree."""
     staged_files = git_files("diff", "--name-only", "--cached", "--diff-filter=ACMRD", root=root)
     if staged_files is None:
@@ -1959,15 +1988,17 @@ def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
             )
         changed = set(added) | dependent_sources(overlay, deleted)
         config = any(Path(name).name in CONFIG_NAMES for name in changed)
-        scope = Scope(changed, deleted, config)
+        scope = Scope(changed, deleted, config, deep)
         return _with_dependency_note(
-            _analyze_tree(overlay, scope, config or not changed, verify), root, verify
+            _analyze_tree(overlay, scope, config or not changed, verify),
+            root,
+            verify,
         )
     finally:
         shutil.rmtree(overlay, ignore_errors=True)
 
 
-def _base_analysis(root: Path, base: str, verify: bool = False) -> Analysis:
+def _base_analysis(root: Path, base: str, verify: bool = False, deep: bool = False) -> Analysis:
     """Analiza HEAD (lo que va al PR), no la copia de trabajo."""
     found = git_files("diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD", root=root)
     if found is None:
@@ -1992,9 +2023,11 @@ def _base_analysis(root: Path, base: str, verify: bool = False) -> Analysis:
             )
         changed = set(found) | dependent_sources(overlay, deleted)
         config = any(Path(item).name in CONFIG_NAMES for item in changed)
-        scope = Scope(changed, deleted, config)
+        scope = Scope(changed, deleted, config, deep)
         return _with_dependency_note(
-            _analyze_tree(overlay, scope, config or not changed, verify), root, verify
+            _analyze_tree(overlay, scope, config or not changed, verify),
+            root,
+            verify,
         )
     finally:
         shutil.rmtree(overlay, ignore_errors=True)
@@ -2003,13 +2036,13 @@ def _base_analysis(root: Path, base: str, verify: bool = False) -> Analysis:
 def _run_analysis(root: Path, options: ValidateOptions) -> Analysis:
     """Corre el modo elegido y devuelve el analisis, sin imprimir."""
     if options.staged:
-        return _staged_analysis(root, options.verify)
+        return _staged_analysis(root, options.verify, options.deep)
     if options.base:
-        return _base_analysis(root, options.base, options.verify)
+        return _base_analysis(root, options.base, options.verify, options.deep)
     projects = discover(root)
     if not projects:
         return Analysis(2, [], [], [], [f"{root}: no encontre un manifiesto de proyecto"])
-    status, violations, warnings, checks = collect(projects, root, options.fix)
+    status, violations, warnings, checks = collect(projects, root, options.fix, options.deep)
     checks.append(_verification_note(options.verify))
     verify_unverified: list[str] = []
     if options.verify:
@@ -2018,7 +2051,7 @@ def _run_analysis(root: Path, options: ValidateOptions) -> Analysis:
         violations.extend(found)
         checks.extend(verify_checks)
     unverified = _unverified(checks) + verify_unverified
-    if violations:
+    if any(violation.blocking for violation in violations):
         status = 1
     elif status != 0 or unverified:
         status = 2
@@ -2047,7 +2080,7 @@ def _apply_ignores(
     ignored = [violation for violation in violations if violation.rule in ignored_rules]
     if ignored:
         violations = [violation for violation in violations if violation.rule not in ignored_rules]
-    if violations:
+    if any(violation.blocking for violation in violations):
         return 1, violations, ignored
     return (2 if status == 2 else 0), violations, ignored
 
@@ -2064,8 +2097,8 @@ def _print_ignored(
     print(f"\nIgnoradas por --ignore: {len(ignored)} hallazgo(s) de {detail}")
 
 
-def _print_summary(violations: list[quality.Violation]) -> None:
-    """Resumen de bloqueo por regla."""
+def _print_summary(violations: list[quality.Violation], advisory: bool = False) -> None:
+    """Resumen de bloqueo por regla, con el peso que corresponde al modo."""
     if not violations:
         return
     counts: dict[str, int] = {}
@@ -2074,6 +2107,10 @@ def _print_summary(violations: list[quality.Violation]) -> None:
     summary = ", ".join(
         f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1])
     )
+    if advisory:
+        print(f"\n[HALLAZGOS] {len(violations)} hallazgo(s): {summary}")
+        print("  El commit sigue; revisa el veredicto tecnico antes de continuar.")
+        return
     print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
     hint = '  - Para continuar: --ignore <regla>[:motivo] o --skip "motivo" en el commit'
     print(hint)
@@ -2088,18 +2125,54 @@ class ValidateOptions:
     ignore: tuple[str, ...] = ()
     staged: bool = False
     verify: bool = False
+    deep: bool = False
+    hook: bool = False
+    skip_reason: str | None = None
 
 
-def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> int:
-    """Audita un proyecto externo y emite un veredicto unico."""
-    root = path.resolve()
-    if not root.is_dir():
-        analysis = Analysis(2, [], [], [], [f"no existe la carpeta {root}"])
-    else:
-        analysis = _run_analysis(root, options)
-    ignored_rules, reasons = _parse_ignores(options.ignore)
-    rejected = ignored_rules & PROTECTED_RULES
-    ignored_rules -= PROTECTED_RULES
+def _completion_command(root: Path, staged: bool) -> str:
+    """Comando para completar la verificacion omitida."""
+    flags = " --staged" if staged else ""
+    return f"python tools/lint.py --project {root}{flags} --validate --verify"
+
+
+def _extra_checks(options: ValidateOptions, root: Path, rejected: set[str]) -> list[quality.Check]:
+    """Checks del skip y de las excepciones rechazadas."""
+    extra: list[quality.Check] = []
+    if options.skip_reason:
+        extra.append(
+            quality.Check(
+                "verificacion",
+                "omitida",
+                f"por --skip: {options.skip_reason}",
+            )
+        )
+        extra.append(
+            quality.Check(
+                "completar-verificacion",
+                "pendiente",
+                _completion_command(root, options.staged),
+            )
+        )
+    if rejected:
+        extra.append(
+            quality.Check(
+                "excepciones",
+                "rechazado",
+                f"no se puede ignorar: {', '.join(sorted(rejected))}",
+            )
+        )
+    return extra
+
+
+def _build_report(
+    analysis: Analysis,
+    options: ValidateOptions,
+    root: Path,
+    ignores: tuple[set[str], list[tuple[str, str]], set[str]],
+) -> tuple[quality.Report, list[quality.Violation], list[quality.Violation]]:
+    """Aplica ignores y arma el reporte con checks y veredicto."""
+    ignored_rules, reasons, rejected = ignores
     status, violations, ignored = _apply_ignores(
         analysis.status, analysis.violations, ignored_rules
     )
@@ -2112,22 +2185,41 @@ def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> in
         ignored_rules=tuple(sorted(ignored_rules)),
         ignored_violations=tuple(ignored),
         ignore_reasons=tuple(reasons),
-        checks=tuple(analysis.checks)
-        + (
-            (
-                quality.Check(
-                    "excepciones",
-                    "rechazado",
-                    f"no se puede ignorar: {', '.join(sorted(rejected))}",
-                ),
-            )
-            if rejected
-            else ()
-        ),
+        checks=tuple(analysis.checks) + tuple(_extra_checks(options, root, rejected)),
         unverified=tuple(analysis.unverified),
     )
+    return report, violations, ignored
+
+
+def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> int:
+    """Audita un proyecto externo y emite un veredicto unico."""
+    root = path.resolve()
+    if not root.is_dir():
+        analysis = Analysis(2, [], [], [], [f"no existe la carpeta {root}"])
+    else:
+        analysis = _run_analysis(root, options)
+    ignored_rules, reasons = _parse_ignores(options.ignore)
+    rejected = ignored_rules & PROTECTED_RULES
+    ignored_rules -= PROTECTED_RULES
+    report, violations, ignored = _build_report(
+        analysis, options, root, (ignored_rules, reasons, rejected)
+    )
+    advisory = options.hook or options.skip_reason is not None
     if as_json:
-        print(quality.render_json(report))
+        payload = json.loads(quality.render_json(report))
+        if advisory:
+            payload["technical_verdict"] = report.verdict
+            payload["technical_exit_code"] = report.exit_code
+            payload["hook_decision"] = "permitir"
+            payload["hook_mode"] = "consultivo"
+        if options.skip_reason:
+            payload["skip"] = {
+                "reason": options.skip_reason,
+                "static_analysis": "ejecutado",
+                "skipped_checks": ["build", "tests"],
+                "completion_command": _completion_command(root, options.staged),
+            }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return report.exit_code
     print(f"\n== validacion externa: {root.name} ==")
     print(quality.render_report(report))
@@ -2135,5 +2227,5 @@ def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> in
         print(f"  aviso: {warning}")
     print(quality.render_text(violations))
     _print_ignored(ignored, ignored_rules, dict(reasons))
-    _print_summary(violations)
+    _print_summary(violations, advisory)
     return report.exit_code

@@ -212,6 +212,8 @@ class Violation:
     message: str
     tool: str
     fixable: bool
+    evidence: tuple[tuple[str, str], ...] = ()
+    blocking: bool = True
 
 
 def _text(value: object) -> str:
@@ -904,7 +906,7 @@ def summary(violations: list[Violation]) -> dict[str, int]:
 
 # ------------------------------------------------------------------ accion
 
-ACTIONS = ("bloqueante", "accionable", "patron", "deuda")
+ACTIONS = ("bloqueante", "accionable", "patron", "deuda", "sugerencia")
 
 # Rompen el build, la seguridad o un contrato observable: se miran primero.
 _BLOCKING_RULES = {
@@ -931,6 +933,12 @@ _BLOCKING_RULES = {
     "tls-inseguro",
     "deserializacion-insegura",
     "shell-injection",
+    "exito-falso",
+    "escritura-sin-outbox",
+    "assert-findfirst",
+    "assert-subcadena",
+    "sin-tests-ejecutados",
+    "comando-falla",
 }
 
 # Deuda estructural: no la introduce el cambio, pero conviene verla aparte.
@@ -976,6 +984,8 @@ def action_of(violation: Violation) -> str:
     nadie lo pierda por falta de mapeo.
     """
     rule = violation.rule.strip().lower()
+    if not violation.blocking:
+        return "sugerencia"
     if rule in _BLOCKING_RULES or rule.startswith("teacher/"):
         return "bloqueante"
     if rule in _DEBT_RULES:
@@ -1019,6 +1029,7 @@ def render_text(violations: list[Violation]) -> str:
                 f"{violation.line:>4}:{violation.column:<3} "
                 f"{violation.message} [{violation.rule}] ({mark})"
             )
+            lines.extend(f"      {label}: {value}" for label, value in violation.evidence)
         lines.append("")
     counts = summary(violations)
     detail = " · ".join(f"{category} {count}" for category, count in counts.items())
@@ -1080,8 +1091,17 @@ def render_report(report: Report) -> str:
 
 
 def _ordered(violations: list[Violation] | tuple[Violation, ...]) -> list[Violation]:
-    """Hallazgos en orden estable para el reporte."""
-    return sorted(violations, key=lambda item: (item.path, item.line, item.column, item.category))
+    """Hallazgos bloqueantes primero y luego en orden estable."""
+    return sorted(
+        violations,
+        key=lambda item: (
+            not item.blocking,
+            item.path,
+            item.line,
+            item.column,
+            item.category,
+        ),
+    )
 
 
 def render_json(report: Report) -> str:

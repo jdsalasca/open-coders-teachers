@@ -124,6 +124,53 @@ valor fabricado por el propio test.
 **Bloquea si:** el test actual no distingue el defecto del contrato. **Sugerencia
 si:** el test es correcto pero se puede simplificar.
 
+## Reglas ejecutables
+
+El contrato no queda solo en este documento. `tools/lintlib/review_quality.py`
+lo ejecuta y cada hallazgo lleva la evidencia del caso concreto.
+
+| Regla | Bloquea | Qué comprueba |
+|---|---|---|
+| `exito-falso` | Sí | La rama de error no termina en éxito, aunque el `return` esté fuera del `catch`. |
+| `escritura-sin-outbox` | Sí | El outbox contiene el mismo evento que se publica; una variable homónima no cubre. |
+| `assert-findfirst` | Sí | La cardinalidad se afirma en el mismo test y sobre la misma colección. |
+| `assert-subcadena` | Sí | Los límites numéricos se comparan exactos, no como subcadena. |
+| `serializacion-variable` | No | Serializar y volver a parsear el mismo valor agrega una copia evitable. |
+| `fuente-ambigua` | No, solo `--review` | Dos fuentes de site sin una resolución efectiva. |
+| `cache-sin-orden` | No, solo `--review` | Una respuesta async escribe estado sin guarda de versión. |
+
+Una señal sin caso reproducible se emite como **sugerencia** y no cambia el
+veredicto. Un defecto probado se emite como **bloqueante** y trae entrada,
+condición, resultado actual, resultado esperado, impacto y prueba mínima.
+
+### Hook y `--skip`
+
+- `--hook --staged` es consultivo: ejecuta el análisis, imprime el veredicto
+  técnico y permite el commit. No reemplaza la validación manual ni la de CI.
+- `--skip "motivo"` deja un permiso de un solo uso, ligado al árbol staged y
+  con diez minutos de vigencia. El análisis estático se ejecuta igual; solo se
+  omiten build y tests. El reporte lista los checks omitidos y el comando para
+  completarlos.
+- Un motivo vacío, un permiso vencido o un árbol staged distinto hacen que se
+  ejecute la revisión normal.
+- La validación manual conserva su código de salida: 1 si hay hallazgos, 2 si
+  falta una herramienta o la verificación quedó incompleta.
+
+### Cobertura por herramienta y modo
+
+| Lenguaje | Análisis estático | Verificación nativa |
+|---|---|---|
+| Java | Checkstyle y PMD | Maven o Gradle: tests de contrato, persistencia y ramas de error |
+| Go | Formato y `golangci-lint` | `go build` y `go test -race` |
+| TypeScript y React | ESLint y formato | `tsc` cuando corresponde; tests y build declarados |
+| Python | Ruff y mypy configurado | `pytest` |
+| Rust | `rustfmt` y Clippy | `cargo build` y `cargo test` |
+| Godot | `gdformat` y `gdlint` | Carga headless del proyecto; si falta el binario, «runtime sin verificar» |
+
+Cada modo (`--staged`, `--base`, `--project`) reporta por separado formato,
+análisis, build, tests, cobertura y verificación incompleta. Un comando que
+ejecutó cero tests, un reporte ilegible y un timeout no cuentan como éxito.
+
 ## Formato obligatorio de un hallazgo bloqueante
 
 ```text
