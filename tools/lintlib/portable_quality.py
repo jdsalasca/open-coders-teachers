@@ -607,10 +607,13 @@ def _format_python(project: Project, root: Path, fix: bool) -> tuple[int, list[q
     located = re.findall(r"(?m)^\s*-->\s+(.+?):(\d+):(\d+)\s*$", output)
     for raw, line, column in located:
         name = raw.strip()
+        candidate = Path(name)
+        if not candidate.is_absolute():
+            candidate = project.folder / candidate
         try:
-            name = Path(name).resolve().relative_to(project.folder).as_posix()
+            name = candidate.resolve().relative_to(project.folder.resolve()).as_posix()
         except ValueError:
-            name = Path(name).name
+            name = candidate.name
         out.append(
             quality.Violation(
                 f"{prefix}/{name}" if prefix else name,
@@ -1049,8 +1052,9 @@ TS_FUNCTION = re.compile(r"\bfunction\s+(\w+)\s*\(")
 TS_ARROW = re.compile(r"(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>")
 TS_METHOD = re.compile(
     r"(?m)^\s{2,}(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*"
-    r"(\w+)\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
+    r"(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
 )
+TS_KEYWORDS = {"if", "for", "while", "switch", "catch"}
 TS_CALLBACK = re.compile(r"=>\s*\{")
 
 
@@ -1070,11 +1074,24 @@ def _ts_arrow_brace(code: str, arrow_at: int) -> int:
     return brace if brace < len(code) and code[brace] == "{" else -1
 
 
+def _ts_body_brace(code: str, start: int) -> int:
+    """Llave del cuerpo, salteando tipos de retorno con objeto literal."""
+    brace = code.find("{", start)
+    while brace >= 0:
+        before = code[:brace].rstrip()[-1:]
+        if before not in {":", "|", "&", "=", "(", ",", "<"}:
+            return brace
+        body = test_quality._block(code, brace)
+        brace = code.find("{", brace + len(body) + 2)
+    return -1
+
+
 def _ts_functional(code: str) -> dict[int, tuple[str, int, int, int]]:
     """Funciones declaradas y flechas con nombre."""
     out: dict[int, tuple[str, int, int, int]] = {}
     for match in TS_FUNCTION.finditer(code):
-        brace = code.find("{", code.find(")", match.end()))
+        close = code.find(")", match.end())
+        brace = _ts_body_brace(code, close + 1) if close >= 0 else -1
         if brace >= 0:
             out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
     for match in TS_ARROW.finditer(code):
@@ -1089,6 +1106,8 @@ def _ts_methods(code: str) -> dict[int, tuple[str, int, int, int]]:
     """Metodos de clase con llave en la misma linea."""
     out: dict[int, tuple[str, int, int, int]] = {}
     for match in TS_METHOD.finditer(code):
+        if match.group(1) in TS_KEYWORDS:
+            continue
         brace = match.end() - 1
         out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
     return out
@@ -1266,20 +1285,29 @@ def _zero_cargo(output: str, _code: int) -> str:
     return ""
 
 
-NPM_COUNTS = (
-    r"Tests:\s+(\d+)\s+passed",
-    r"(\d+)\s+passing",
-    r"# tests (\d+)",
-    r"# pass (\d+)",
-)
-
-
-def _npm_counts(output: str) -> int | None:
-    """Casos ejecutados segun el reporte estructurado del runner."""
-    for pattern in NPM_COUNTS:
-        match = re.search(pattern, output, re.IGNORECASE)
-        if match:
-            return int(match.group(1))
+def _npm_report(output: str) -> tuple[int, int] | None:
+    """(ejecutados, omitidos) de un reporte estructurado del runner."""
+    jest = re.search(r"Tests:\s+(\d+) passed", output, re.IGNORECASE)
+    vitest = re.search(r"Tests\s+(\d+) passed", output)
+    mocha = re.search(r"(\d+) passing", output)
+    primary = jest or vitest or mocha
+    if primary is not None:
+        ran = int(primary.group(1))
+        skipped = re.search(r"(\d+) skipped", output) or re.search(r"(\d+) pending", output)
+        return ran, int(skipped.group(1)) if skipped else 0
+    node_spec = re.search(r"(?:ℹ|i)\s*pass\s+(\d+)", output)
+    if node_spec:
+        skipped = re.search(r"(?:ℹ|i)\s*skipped\s+(\d+)", output)
+        return int(node_spec.group(1)), int(skipped.group(1)) if skipped else 0
+    tests = re.search(r"# tests (\d+)", output)
+    passed = re.search(r"# pass (\d+)", output)
+    plan = re.search(r"1\.\.(\d+)", output)
+    ok = re.search(r"(?m)^ok \d+", output)
+    evidence = passed or plan or ok
+    if tests is not None and evidence is not None:
+        ran = int(evidence.group(1))
+        skip = re.search(r"# skip (\d+)", output)
+        return ran, int(skip.group(1)) if skip else 0
     return None
 
 
@@ -1287,10 +1315,34 @@ def _zero_npm(output: str, _code: int) -> str:
     """Npm test: exige un reporte con conteo de casos."""
     if re.search(r"No tests found", output):
         return "no ejecuto tests"
-    counts = _npm_counts(output)
-    if counts is None:
+    report = _npm_report(output)
+    if report is None:
         return "sin reporte de tests"
-    return "no ejecuto tests" if counts == 0 else ""
+    ran, skipped = report
+    if ran:
+        return ""
+    return "todos los tests se omitieron" if skipped else "no ejecuto tests"
+
+
+def _runner_detail(label: str, output: str) -> str:
+    """Cuantos casos ejecuto el runner, para el check del reporte."""
+    if label in {"npm test", "npm run test"}:
+        report = _npm_report(output)
+        return f"{report[0]} test(s), {report[1]} omitido(s)" if report else ""
+    patterns = {
+        "pytest": r"(\d+) passed",
+        "cargo test": r"(\d+) passed",
+        "mvn test": r"Tests run: (\d+)",
+        "gradlew test": r"Tests run: (\d+)",
+    }
+    pattern = patterns.get(label)
+    if pattern:
+        match = re.search(pattern, output)
+        return f"{match.group(1)} test(s)" if match else ""
+    if label == "go test":
+        runs = len(re.findall(r"(?m)^=== RUN\s", output))
+        return f"{runs} test(s)"
+    return ""
 
 
 def _zero_maven(output: str, _code: int) -> str:
@@ -1357,7 +1409,7 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
             status = 1
             continue
         if code == 0:
-            checks.append(quality.Check(command_name, "ok", ""))
+            checks.append(quality.Check(command_name, "ok", _runner_detail(command.label, output)))
             continue
         detail = _last_line(output)
         checks.append(quality.Check(command_name, "hallazgos", detail))

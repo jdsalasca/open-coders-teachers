@@ -2798,6 +2798,18 @@ def test_zero_npm_sin_reporte() -> None:
         "un texto sin conteo paso como test",
     )
     check(
+        bool(portable_quality._zero_tests("npm test", "# tests 1", 0)),
+        "un texto con # tests paso como test",
+    )
+    check(
+        not portable_quality._zero_tests("npm test", "ℹ pass 1\nℹ tests 1", 0),
+        "el reporter nativo de Node fue rechazado",
+    )
+    check(
+        bool(portable_quality._zero_tests("npm test", "ℹ pass 0\nℹ skipped 1\nℹ tests 1", 0)),
+        "una suite toda omitida paso como test",
+    )
+    check(
         not portable_quality._zero_tests("npm test", "Tests: 3 passed, 3 total", 0),
         "un runner real no deberia bloquear",
     )
@@ -2951,6 +2963,18 @@ def test_ts_rutinas() -> None:
         (root / "OneLine.tsx").write_text(
             "const one = (x) => x;\nif (x) { run(); }\n", encoding="utf-8"
         )
+        (root / "Generic.tsx").write_text(
+            f"class Generic {{\n  render<T>(x: T): T {{\n{body}\n    return x;\n  }}\n}}\n",
+            encoding="utf-8",
+        )
+        (root / "ObjectReturn.tsx").write_text(
+            f"function make(): {{ a: number }} {{\n{body}\n  return {{ a: 1 }};\n}}\n",
+            encoding="utf-8",
+        )
+        (root / "IfOnly.tsx").write_text(
+            "export function wrapper() {\n  if (x) {\n    run();\n  }\n}\n",
+            encoding="utf-8",
+        )
         project = lint.Project(
             "node",
             root,
@@ -2961,6 +2985,9 @@ def test_ts_rutinas() -> None:
                 str(root / "Method.tsx"),
                 str(root / "Callback.tsx"),
                 str(root / "OneLine.tsx"),
+                str(root / "Generic.tsx"),
+                str(root / "ObjectReturn.tsx"),
+                str(root / "IfOnly.tsx"),
             ],
         )
         found = portable_quality.routine_violations(project, root, "typescript")
@@ -2975,7 +3002,13 @@ def test_ts_rutinas() -> None:
         not any(violation.path == "Ok.tsx" for violation in found),
         str([(violation.path, violation.rule) for violation in found]),
     )
-    for name in ("Arrow.tsx", "Method.tsx", "Callback.tsx"):
+    for name in (
+        "Arrow.tsx",
+        "Method.tsx",
+        "Callback.tsx",
+        "Generic.tsx",
+        "ObjectReturn.tsx",
+    ):
         check(
             any(violation.rule == "rutina-larga" and violation.path == name for violation in found),
             f"{name}: {[(violation.path, violation.rule) for violation in found]}",
@@ -2983,6 +3016,13 @@ def test_ts_rutinas() -> None:
     check(
         not any(violation.path == "OneLine.tsx" for violation in found),
         str([(violation.path, violation.rule) for violation in found]),
+    )
+    check(
+        not any(
+            violation.path == "IfOnly.tsx" and violation.message.startswith("if:")
+            for violation in found
+        ),
+        str([(violation.path, violation.rule, violation.message) for violation in found]),
     )
 
 
@@ -3046,6 +3086,36 @@ def test_cli_staged_formato_lee_el_indice() -> None:
     formatos = [violation for violation in payload["violations"] if violation["rule"] == "formato"]
     check(len(formatos) == 1, str(payload["violations"][:5]))
     check(formatos[0]["path"] == "app.py", str(formatos[0]))
+
+
+def test_formato_dos_archivos_mismo_nombre() -> None:
+    """Dos converter.py en carpetas distintas se reportan por separado."""
+    if not has_tool("ruff"):
+        skip_test("ruff no esta instalado")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        for folder in ("first", "second"):
+            (repo / folder).mkdir()
+            (repo / folder / "converter.py").write_text('"""C."""\n\nVALUE=1\n', encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\n\ndef test_v() -> None:\n    """V."""\n    assert True\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+
+        proc = _cli("--project", str(repo), "--validate", "--ignore", "S101", "--json")
+
+    payload = json.loads(proc.stdout)
+    paths = sorted(
+        violation["path"] for violation in payload["violations"] if violation["rule"] == "formato"
+    )
+    check(paths == ["first/converter.py", "second/converter.py"], str(paths))
 
 
 if __name__ == "__main__":
