@@ -715,7 +715,15 @@ def _null_violations(file: JavaFile) -> list[quality.Violation]:
         column = match.start() - code.rfind("\n", 0, match.start())
         out.append(
             quality.Violation(
-                file.relative, line, column, rule.category, rule.name, message, "java", False
+                file.relative,
+                line,
+                column,
+                rule.category,
+                rule.name,
+                message,
+                "java",
+                False,
+                blocking=bool(static_imports),
             )
         )
     for match in NULL_STATIC_RE.finditer(code):
