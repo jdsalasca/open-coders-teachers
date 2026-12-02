@@ -3022,6 +3022,10 @@ def test_ts_rutinas() -> None:
             f"{body}\n  return x;\n}}\n",
             encoding="utf-8",
         )
+        (root / "Generator.tsx").write_text(
+            f"export function* gen<T>(x: T): Generator<T> {{\n{body}\n  yield x;\n}}\n",
+            encoding="utf-8",
+        )
         project = lint.Project(
             "node",
             root,
@@ -3041,6 +3045,7 @@ def test_ts_rutinas() -> None:
                 str(root / "Overload.tsx"),
                 str(root / "Multiline.tsx"),
                 str(root / "FnTypeGeneric.tsx"),
+                str(root / "Generator.tsx"),
             ],
         )
         found = portable_quality.routine_violations(project, root, "typescript")
@@ -3067,6 +3072,7 @@ def test_ts_rutinas() -> None:
         "Overload.tsx",
         "Multiline.tsx",
         "FnTypeGeneric.tsx",
+        "Generator.tsx",
     ):
         check(
             any(violation.rule == "rutina-larga" and violation.path == name for violation in found),
@@ -3325,6 +3331,18 @@ def test_java_record_copia_defensiva() -> None:
             "  Cart { this.items = items == null ? List.of() : List.copyOf(items); }\n}\n",
             0,
         ),
+        "if comparte": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { if (items.isEmpty()) { this.items = items; } "
+            "else { this.items = List.copyOf(items); } }\n}\n",
+            1,
+        ),
+        "if seguro": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { if (items == null) { this.items = List.of(); } "
+            "else { this.items = List.copyOf(items); } }\n}\n",
+            0,
+        ),
     }
     for label, (text, esperados) in casos.items():
         with tempfile.TemporaryDirectory() as tmp:
@@ -3479,6 +3497,16 @@ def test_node_script_falso_no_es_runner() -> None:
         project = lint.Project("node", folder, [])
         check(portable_quality._node_runner_missing(project), "acepto node -e")
         (folder / "package.json").write_text(
+            json.dumps({"name": "x", "scripts": {"test": "node -e \"console.log('jest')\""}}),
+            encoding="utf-8",
+        )
+        check(portable_quality._node_runner_missing(project), "acepto jest en un texto")
+        (folder / "package.json").write_text(
+            json.dumps({"name": "x", "scripts": {"test": "npm run unit", "unit": "jest"}}),
+            encoding="utf-8",
+        )
+        check(not portable_quality._node_runner_missing(project), "rechazo alias npm run unit")
+        (folder / "package.json").write_text(
             '{"name": "x", "scripts": {"test": "jest"}}', encoding="utf-8"
         )
         check(not portable_quality._node_runner_missing(project), "rechazo jest")
@@ -3508,6 +3536,33 @@ def test_ignore_no_oculta_incompleto() -> None:
     payload = json.loads(buffer.getvalue())
     check(status == 2, f"esperaba 2, obtuve {status}")
     check(payload["ok"] is False and payload["verdict"] == "incompleto", str(payload))
+
+
+def test_tests_touch_changes_suite_completa() -> None:
+    """La suite completa cuenta aunque el test no este en el diff."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "pricing.py").write_text(
+            '"""P."""\n\n\ndef price(x: int) -> int:\n    """P."""\n    return x\n',
+            encoding="utf-8",
+        )
+        (root / "tests").mkdir()
+        (root / "tests" / "test_pricing.py").write_text(
+            '"""T."""\n\nfrom pricing import price\n\n\ndef test_p() -> None:\n'
+            '    """P."""\n    assert price(1) == 1\n',
+            encoding="utf-8",
+        )
+        project = lint.Project("python", root, [str(root / "pricing.py")])
+        found = portable_quality._tests_touch_changes(project, root, {"pricing.py"})
+        check(not found, str(found))
+
+        (root / "tests" / "test_pricing.py").write_text(
+            '"""T."""\n\n\ndef test_p() -> None:\n    """P."""\n'
+            '    pricing = 1\n    assert int("42") == 42\n',
+            encoding="utf-8",
+        )
+        found = portable_quality._tests_touch_changes(project, root, {"pricing.py"})
+        check(len(found) == 1 and found[0].rule == "test-sin-cambio", str(found))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -1108,7 +1109,7 @@ TS_ARROW = re.compile(
 )
 TS_METHOD = re.compile(
     r"(?m)^\s{2,}(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*"
-    r"(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
+    r"\*?\s*(\w+)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^{]+)?\{"
 )
 TS_KEYWORDS = {"if", "for", "while", "switch", "catch"}
 TS_CALLBACK = re.compile(r"=>\s*\{")
@@ -1193,7 +1194,7 @@ def _ts_signed_body(code: str, start: int) -> int:
 def _ts_declarations(code: str) -> dict[int, tuple[str, int, int, int]]:
     """Funciones declaradas, con genericos y firmas multilinea."""
     out: dict[int, tuple[str, int, int, int]] = {}
-    for match in re.finditer(r"\bfunction\s+(\w+)", code):
+    for match in re.finditer(r"\bfunction\s*\*?\s*(\w+)", code):
         pos = _ts_skip_space(code, match.end())
         if pos < len(code) and code[pos] == "<":
             pos = _ts_generic_end(code, pos)
@@ -1582,17 +1583,66 @@ def _test_outcome(
     return _zero_tests(label, output, code or 0), _runner_detail(label, output)
 
 
-NODE_RUNNER = re.compile(
-    r"\b(?:jest|vitest|mocha|ava|tap|playwright|karma|uvu|jasmine|"
-    r"node\s+--test|web-test-runner)\b",
-    re.IGNORECASE,
-)
+NODE_RUNNERS = {
+    "jest",
+    "vitest",
+    "mocha",
+    "ava",
+    "tap",
+    "playwright",
+    "karma",
+    "uvu",
+    "jasmine",
+    "web-test-runner",
+}
+NODE_WRAPPERS = {"npx", "cross-env", "env", "dotenv", "nyc", "c8", "time"}
+
+
+def _segment_tokens(segment: str) -> list[str]:
+    """Tokens del comando, sin wrappers ni variables de entorno."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return []
+    while tokens and (tokens[0] in NODE_WRAPPERS or "=" in tokens[0]):
+        tokens = tokens[1:]
+    return tokens
+
+
+def _segment_runner(tokens: list[str], scripts: dict[str, str], seen: set[str]) -> bool:
+    """True si el comando de un segmento es un runner o delega en un alias."""
+    if not tokens:
+        return False
+    command = Path(tokens[0]).name
+    if command in NODE_RUNNERS:
+        return True
+    if command == "node" and "--test" in tokens:
+        return True
+    if command not in {"npm", "yarn", "pnpm"}:
+        return False
+    alias = ""
+    if len(tokens) >= 3 and tokens[1] == "run":
+        alias = tokens[2]
+    elif len(tokens) >= 2 and tokens[1] == "test":
+        alias = "test"
+    if not alias or alias in seen or alias not in scripts:
+        return False
+    return _script_runner(scripts[alias], scripts, seen | {alias})
+
+
+def _script_runner(script: str, scripts: dict[str, str], seen: set[str]) -> bool:
+    """True si el script (o su alias de npm) invoca un runner real."""
+    for segment in re.split(r"&&|\|\||;", script):
+        if _segment_runner(_segment_tokens(segment), scripts, seen):
+            return True
+    return False
 
 
 def _node_runner_missing(project: Project) -> bool:
-    """True si el script de test no invoca un runner conocido."""
-    script = _package_scripts(project.folder).get("test", "")
-    return bool(script) and not NODE_RUNNER.search(script)
+    """True si el script de test no termina invocando un runner conocido."""
+    scripts = _package_scripts(project.folder)
+    script = scripts.get("test", "")
+    return bool(script) and not _script_runner(script, scripts, {"test"})
 
 
 def _guard_checks(
@@ -1720,13 +1770,26 @@ def _merge_projects(base: list[Project], extra: list[Project]) -> list[Project]:
 
 
 def _test_files(project: Project) -> list[Path]:
-    """Tests del proyecto, con su lenguaje."""
-    return [
-        Path(path)
-        for path in project.files
-        if test_quality._is_test("python", Path(path))
-        or test_quality._is_test("typescript", Path(path))
-    ]
+    """Suite completa del proyecto, aunque sus tests no esten en el diff."""
+    found: list[Path] = []
+    for language in ("python", "typescript"):
+        found.extend(test_quality._files(project.folder, language))
+    return sorted(found)
+
+
+def _references_module(path: Path, module: str) -> bool:
+    """True si el test importa el modulo cambiado, no solo lo nombra."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix == ".py":
+        return bool(
+            re.search(rf"(?m)^\s*(?:from|import)\s+(?:[\w.]*\.)?{re.escape(module)}\b", text)
+        )
+    return bool(
+        re.search(
+            rf"""(?:from\s*|require\s*\(\s*)['"][^'"]*\b{re.escape(module)}\b""",
+            text,
+        )
+    )
 
 
 def _tests_touch_changes(
@@ -1736,10 +1799,6 @@ def _tests_touch_changes(
     tests = _test_files(project)
     if not tests:
         return []
-    texts = [
-        test_quality._code_only(path.read_text(encoding="utf-8", errors="replace"), "python")
-        for path in tests
-    ]
     out: list[quality.Violation] = []
     prefix = project_prefix(project, root)
     for path in sorted(changed):
@@ -1754,7 +1813,7 @@ def _tests_touch_changes(
         if relative.suffix not in {".py", ".ts", ".tsx"}:
             continue
         module = relative.stem
-        if any(re.search(rf"\b{re.escape(module)}\b", text) for text in texts):
+        if any(_references_module(test_path, module) for test_path in tests):
             continue
         out.append(
             quality.Violation(

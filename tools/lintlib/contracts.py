@@ -700,7 +700,10 @@ def _record(source: SourceFile) -> list[quality.Violation]:
             continue
         body = _constructor_body(source.text, name, match.end())
         for field in collection:
-            assignments = re.findall(rf"(?:this\.)?{re.escape(field)}\s*=\s*([^;]+);", body)
+            assignments = re.findall(
+                rf"(?:this\.)?{re.escape(field)}\s*(?<![=!<>])=(?!=)\s*([^;]+);",
+                body,
+            )
             if assignments and all(_copy_expression_safe(item, field) for item in assignments):
                 continue
             message = (

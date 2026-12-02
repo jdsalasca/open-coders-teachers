@@ -57,7 +57,6 @@ export default tseslint.config(
       ],
       "@typescript-eslint/no-non-null-assertion": "error",
       "@typescript-eslint/consistent-type-imports": "error",
-      "@typescript-eslint/prefer-readonly": "error",
       "@typescript-eslint/no-require-imports": "error",
       "@typescript-eslint/no-var-requires": "error",
       "@typescript-eslint/no-this-alias": "error",

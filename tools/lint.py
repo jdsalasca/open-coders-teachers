@@ -1140,7 +1140,6 @@ CONFIG_LANGS = {
     ".github/workflows/ci.yml": "*",
     ".github/workflows/mutation.yml": "*",
     "tools/lint.py": "*",
-    "tools/test_lint.py": "*",
     "tools/check_links.py": "*",
     "tools/check_adr.py": "*",
     "tools/coverage_gate.py": "*",
