@@ -412,16 +412,32 @@ def _brace_false(text: str, language: str) -> list[Finding]:
     return out
 
 
+GO_FUNC = re.compile(
+    r"func\s+(?:\([^)]*\)\s*)?\w+\s*\([^)]*\)\s*"
+    r"(?:\(([^)]*)\)|(\w+))\s*\{"
+)
+
+
+def _go_single_error(text: str, offset: int) -> bool:
+    """True si la funcion devuelve solo error, no una tupla con estado."""
+    matches = list(GO_FUNC.finditer(text[:offset]))
+    if not matches:
+        return False
+    returns = (matches[-1].group(1) or matches[-1].group(2) or "").strip()
+    return returns == "error"
+
+
 def _go_false(text: str, _language: str) -> list[Finding]:
     """If err != nil que no propaga y termina en exito."""
     out: list[Finding] = []
     for _, body, offset in _brace_bodies(text, "go"):
         code = _code(body, "go")
+        single_error = _go_single_error(text, offset)
         for match in re.finditer(r"if\s+(?:[^;{]*;\s*)?err\s*!=\s*nil\s*\{", code):
             error_body, error_end = _block_span(code, match.end() - 1)
-            if not error_body.strip() or THROW.search(error_body):
+            if not single_error or not error_body.strip() or THROW.search(error_body):
                 continue
-            success = re.search(r"\breturn\s+(?:nil|true)\b", error_body)
+            success = re.search(r"\breturn\s+nil\b", error_body)
             if success is not None:
                 out.append(
                     _false_success_finding(
@@ -432,7 +448,7 @@ def _go_false(text: str, _language: str) -> list[Finding]:
                     )
                 )
                 continue
-            after = re.search(r"\breturn\s+(?:nil|true)\b", code[error_end:])
+            after = re.search(r"\breturn\s+nil\b", code[error_end:])
             if after is None:
                 continue
             out.append(

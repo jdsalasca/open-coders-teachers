@@ -155,6 +155,14 @@ PMD = MavenCheck(
     report="pmd-xml",
 )
 
+
+def _has_blocking(
+    violations: list[quality.Violation] | tuple[quality.Violation, ...],
+) -> bool:
+    """Solo las reglas de accion bloqueante frenan el gate."""
+    return any(quality.action_of(violation) == "bloqueante" for violation in violations)
+
+
 CONFIG_NAMES = {
     "package.json",
     "package-lock.json",
@@ -571,7 +579,7 @@ def validate_project(
     fmt_status, formatted = formatter_violations(project, root, fix)
     prefix = project_prefix(project, root)
     reviews = review_quality.analyze(project.folder, project.kind, deep)
-    review_status = 1 if any(item.blocking for item in reviews) else 0
+    review_status = 1 if _has_blocking(reviews) else 0
     return (
         max(status, project_status, fmt_status, review_status),
         [*violations, *found, *formatted, *prefixed(reviews, prefix)],
@@ -1793,6 +1801,7 @@ class Scope:
     deleted: list[str]
     config: bool = False
     deep: bool = False
+    lines: dict[str, set[int]] | None = None
 
 
 def _projects_touching(projects: list[Project], root: Path, removed: list[str]) -> list[Project]:
@@ -1903,6 +1912,99 @@ def _verification_note(verify: bool) -> quality.Check:
     return quality.Check("verificacion", "omitida", "usa --verify para tests y build")
 
 
+FILE_LEVEL_RULES = {
+    "sin-tests",
+    "test-sin-cambio",
+    "herramienta",
+    "comando-falla",
+    "sin-tests-ejecutados",
+    "max-file-lines",
+    "max-file-slop",
+    "filelength",
+    "classfanoutcomplexity",
+    "methodcount",
+    "outertypenumber",
+    "cargo",
+}
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _parse_hunk_lines(output: str) -> dict[str, set[int]]:
+    """Lineas nuevas por archivo a partir de un diff unificado."""
+    out: dict[str, set[int]] = {}
+    current: str | None = None
+    for line in output.splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+            out.setdefault(current, set())
+            continue
+        if line.startswith("+++ ") or line.startswith("--- "):
+            current = None
+            continue
+        match = HUNK.match(line)
+        if match and current is not None:
+            start = int(match.group(1))
+            count = int(match.group(2) or 1)
+            out[current].update(range(start, start + count))
+    return out
+
+
+def _diff_lines(
+    root: Path, *, staged: bool = False, base: str | None = None
+) -> dict[str, set[int]]:
+    """Lineas nuevas por archivo: solo lo que el cambio agrega o modifica."""
+    args = ["git", "diff", "--unified=0", "--no-color", "--diff-filter=ACMR"]
+    if staged:
+        args.append("--cached")
+    elif base:
+        args.append(f"{base}...HEAD")
+    else:
+        return {}
+    try:
+        proc = subprocess.run(  # noqa: S603 - git esta en el PATH
+            args,
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return {}
+    if proc.returncode != 0:
+        return {}
+    return _parse_hunk_lines(proc.stdout)
+
+
+def _downgrade_preexisting(
+    violations: list[quality.Violation], lines: dict[str, set[int]]
+) -> list[quality.Violation]:
+    """Una linea vieja no bloquea: se muestra como sugerencia con su alcance."""
+    out: list[quality.Violation] = []
+    for violation in violations:
+        changed = lines.get(violation.path)
+        if (
+            changed is None
+            or violation.line in changed
+            or violation.rule in FILE_LEVEL_RULES
+            or not violation.blocking
+        ):
+            out.append(violation)
+            continue
+        out.append(
+            replace(
+                violation,
+                blocking=False,
+                evidence=(
+                    *violation.evidence,
+                    (
+                        "alcance",
+                        "la linea no fue modificada por este cambio; se muestra como sugerencia",
+                    ),
+                ),
+            )
+        )
+    return out
+
+
 def _relative_paths(violations: list[quality.Violation], root: Path) -> list[quality.Violation]:
     """Quita el prefijo absoluto del overlay de las rutas del reporte."""
     absolute = root.as_posix().rstrip("/")
@@ -1936,6 +2038,8 @@ def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False)
     status, violations, warnings, checks = collect(scoped, overlay, False, scope.deep)
     violations.extend(refcheck.broken_references(overlay, scope.deleted))
     violations = _relative_paths(violations, overlay)
+    if scope.lines is not None:
+        violations = _downgrade_preexisting(violations, scope.lines)
     if not scope.config:
         violations = [
             violation
@@ -1951,9 +2055,9 @@ def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False)
         violations.extend(found)
         checks.extend(verify_checks)
     unverified = _unverified(checks) + (verify_unverified if verify else [])
-    if any(violation.blocking for violation in violations):
+    if _has_blocking(violations):
         status = 1
-    elif status != 0 or unverified:
+    elif unverified or status == 2:
         status = 2
     else:
         status = 0
@@ -1992,7 +2096,7 @@ def _with_dependency_note(analysis: Analysis, root: Path, verify: bool) -> Analy
     if not verify or not _heavy_dirs(root):
         return analysis
     note = "dependencias locales excluidas: resuelvelas desde el lockfile en un entorno aislado"
-    status = 1 if any(item.blocking for item in analysis.violations) else 2
+    status = 1 if _has_blocking(analysis.violations) else 2
     return replace(analysis, status=status, unverified=[*analysis.unverified, note])
 
 
@@ -2020,7 +2124,8 @@ def _staged_analysis(root: Path, verify: bool = False, deep: bool = False) -> An
             )
         changed = set(added) | dependent_sources(overlay, deleted)
         config = any(Path(name).name in CONFIG_NAMES for name in changed)
-        scope = Scope(changed, deleted, config, deep)
+        lines = _diff_lines(root, staged=True)
+        scope = Scope(changed, deleted, config, deep, lines)
         return _with_dependency_note(
             _analyze_tree(overlay, scope, config or not changed, verify),
             root,
@@ -2055,7 +2160,8 @@ def _base_analysis(root: Path, base: str, verify: bool = False, deep: bool = Fal
             )
         changed = set(found) | dependent_sources(overlay, deleted)
         config = any(Path(item).name in CONFIG_NAMES for item in changed)
-        scope = Scope(changed, deleted, config, deep)
+        lines = _diff_lines(root, base=base)
+        scope = Scope(changed, deleted, config, deep, lines)
         return _with_dependency_note(
             _analyze_tree(overlay, scope, config or not changed, verify),
             root,
@@ -2083,9 +2189,9 @@ def _run_analysis(root: Path, options: ValidateOptions) -> Analysis:
         violations.extend(found)
         checks.extend(verify_checks)
     unverified = _unverified(checks) + verify_unverified
-    if any(violation.blocking for violation in violations):
+    if _has_blocking(violations):
         status = 1
-    elif status != 0 or unverified:
+    elif unverified or status == 2:
         status = 2
     return Analysis(status, violations, checks, warnings, unverified)
 
@@ -2112,7 +2218,7 @@ def _apply_ignores(
     ignored = [violation for violation in violations if violation.rule in ignored_rules]
     if ignored:
         violations = [violation for violation in violations if violation.rule not in ignored_rules]
-    if any(violation.blocking for violation in violations):
+    if _has_blocking(violations):
         return 1, violations, ignored
     return (2 if status == 2 else 0), violations, ignored
 

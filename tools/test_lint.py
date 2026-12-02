@@ -1774,7 +1774,7 @@ def _proyecto_limpio(repo: Path) -> None:
 
 
 def test_cli_base_analiza_el_commit() -> None:
-    """Un HEAD con F401 falla aunque la copia local este corregida."""
+    """Un HEAD con exito-falso falla aunque la copia local este corregida."""
     if not has_tool("ruff"):
         skip_test("ruff no esta instalado: corre tools/setup.ps1")
         return
@@ -1783,8 +1783,12 @@ def test_cli_base_analiza_el_commit() -> None:
         _init_repo(repo)
         _proyecto_python(repo)
         _commit_all(repo, "base")
-        (repo / "app.py").write_text("import os\nVALUE = 1\n", encoding="utf-8")
-        _commit_all(repo, "rompe el import")
+        (repo / "app.py").write_text(
+            "def f():\n    try:\n        save()\n    except Exception:\n"
+            "        log(e)\n    return True\n",
+            encoding="utf-8",
+        )
+        _commit_all(repo, "rompe el error")
         (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
 
         proc = _cli("--project", str(repo), "--validate", "--base", "HEAD~1", "--json")
@@ -1794,7 +1798,7 @@ def test_cli_base_analiza_el_commit() -> None:
     check(payload["ok"] is False, str(payload)[:300])
     check(payload["verdict"] == "bloqueado", str(payload)[:300])
     rules = {violation["rule"] for violation in payload["violations"]}
-    check("F401" in rules, f"no analizo el commit: {sorted(rules)}")
+    check("exito-falso" in rules, f"no analizo el commit: {sorted(rules)}")
 
 
 def test_cli_base_borrado_del_ultimo_test() -> None:
@@ -1852,7 +1856,7 @@ def test_cli_base_borrado_rompe_import() -> None:
 
 
 def test_cli_staged_analiza_el_indice() -> None:
-    """Un import staged falla aunque el working tree ya este corregido."""
+    """Un exito-falso staged falla aunque el working tree ya este corregido."""
     if not has_tool("ruff"):
         skip_test("ruff no esta instalado: corre tools/setup.ps1")
         return
@@ -1861,7 +1865,11 @@ def test_cli_staged_analiza_el_indice() -> None:
         _init_repo(repo)
         _proyecto_python(repo)
         _commit_all(repo, "base")
-        (repo / "app.py").write_text("import os\nVALUE = 1\n", encoding="utf-8")
+        (repo / "app.py").write_text(
+            "def f():\n    try:\n        save()\n    except Exception:\n"
+            "        log(e)\n    return True\n",
+            encoding="utf-8",
+        )
         _git(repo, "add", "app.py")
         (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
 
@@ -1870,7 +1878,7 @@ def test_cli_staged_analiza_el_indice() -> None:
     payload = json.loads(proc.stdout)
     check(proc.returncode == 1, f"esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}")
     rules = {violation["rule"] for violation in payload["violations"]}
-    check("F401" in rules, f"no analizo el indice: {sorted(rules)}")
+    check("exito-falso" in rules, f"no analizo el indice: {sorted(rules)}")
 
 
 def test_cli_sin_manifiesto_es_incompleto() -> None:
@@ -1994,7 +2002,11 @@ def test_cli_base_no_depende_de_la_copia_local() -> None:
             _init_repo(repo)
             _proyecto_python(repo)
             _commit_all(repo, "base")
-            (repo / "app.py").write_text("import os\nVALUE = 1\n", encoding="utf-8")
+            (repo / "app.py").write_text(
+                "def f():\n    try:\n        save()\n    except Exception:\n"
+                "        log(e)\n    return True\n",
+                encoding="utf-8",
+            )
             _commit_all(repo, "rompe")
             if estado == "corregido":
                 (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -2009,7 +2021,7 @@ def test_cli_base_no_depende_de_la_copia_local() -> None:
             f"{estado}: esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}",
         )
         rules = {violation["rule"] for violation in payload["violations"]}
-        check("F401" in rules, f"{estado}: no analizo HEAD: {sorted(rules)}")
+        check("exito-falso" in rules, f"{estado}: no analizo HEAD: {sorted(rules)}")
         check(payload["checks"], f"{estado}: checks vacio")
 
 
@@ -4215,6 +4227,81 @@ def test_godot_arranque_no_es_test() -> None:
         labels = [command.label for command in portable_quality._godot_commands(root)]
     check(labels == ["godot arranque", "godot tests"], str(labels))
     check(portable_quality.REQUIRED_TESTS["godot"] == ("godot tests",), "falta exigir tests")
+
+
+def test_preexisting_line_no_bloquea() -> None:
+    """Una linea que el cambio no toco se muestra como sugerencia."""
+    violation = quality.Violation("a.py", 10, 1, "calidad", "exito-falso", "fallo", "review", False)
+    changed = quality.Violation("a.py", 20, 1, "calidad", "exito-falso", "fallo", "review", False)
+    file_level = quality.Violation("a.py", 1, 1, "tests", "sin-tests", "sin tests", "review", False)
+    found = portable_quality._downgrade_preexisting(
+        [violation, changed, file_level], {"a.py": {20}}
+    )
+    check(not found[0].blocking, "la linea vieja no debe bloquear")
+    check(found[0].evidence[-1][0] == "alcance", str(found[0].evidence))
+    check(found[1].blocking, "la linea nueva debe bloquear")
+    check(found[2].blocking, "la regla de archivo debe bloquear")
+
+
+def test_solo_accion_bloqueante_frena_el_gate() -> None:
+    """Una deuda o un patron no bloquean; un error de negocio si."""
+    debt = quality.Violation(
+        "a.py", 1, 1, "deuda", "max-file-lines", "archivo largo", "size", False
+    )
+    pattern = quality.Violation("a.py", 2, 1, "calidad", "lll", "linea larga", "lint", False)
+    bug = quality.Violation("a.py", 3, 1, "calidad", "exito-falso", "fallo", "review", False)
+    check(quality.action_of(debt) == "deuda", quality.action_of(debt))
+    check(not portable_quality._has_blocking([debt, pattern]), "deuda no bloquea")
+    check(portable_quality._has_blocking([bug]), "el error de negocio debe bloquear")
+
+
+def test_diff_lines_solo_lo_cambiado() -> None:
+    """El diff devuelve las lineas nuevas, no el archivo completo."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        path = repo / "a.py"
+        path.write_text("uno\ndos\ntres\n", encoding="utf-8")
+        _init_repo(repo)
+        _commit_all(repo, "base")
+        resolved = run(["git", "rev-parse", "HEAD"], cwd=repo)
+        check(resolved.returncode == 0, "git rev-parse fallo")
+        base = resolved.stdout.strip()
+        path.write_text("uno\ndos cambiado\ntres\n", encoding="utf-8")
+        _commit_all(repo, "cambio")
+        lines = portable_quality._diff_lines(repo, base=base)
+    check(lines.get("a.py") == {2}, str(lines))
+
+
+def test_go_exito_falso_solo_error_unico() -> None:
+    """El retorno nil solo bloquea cuando el error es el unico retorno."""
+    casos = {
+        "single error": (
+            "func f() error {\n    if err := repo.Save(x); err != nil {\n"
+            "        log(err)\n    }\n    return nil\n}\n",
+            1,
+        ),
+        "multi not found": (
+            "func f() (string, bool, error) {\n    item, err := repo.Get(x)\n"
+            "    if err != nil {\n        if errors.Is(err, notFound) {\n"
+            '            return "", false, nil\n        }\n'
+            '        return "", false, err\n    }\n'
+            "    return item, true, nil\n}\n",
+            0,
+        ),
+        "bool fallback": (
+            "func include(value string) bool {\n"
+            "    parsed, err := strconv.ParseBool(value)\n"
+            "    if err != nil {\n        return true\n    }\n"
+            "    return parsed\n}\n",
+            0,
+        ),
+    }
+    for name, (text, esperado) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.go").write_text(text, encoding="utf-8")
+            found = [v for v in review_quality.analyze(root, "go") if v.rule == "exito-falso"]
+        check(len(found) == esperado, f"{name}: {[(v.line) for v in found]}")
 
 
 if __name__ == "__main__":
