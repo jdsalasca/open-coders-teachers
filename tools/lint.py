@@ -802,12 +802,15 @@ def emit_json(
     return status
 
 
-def finish(status: int) -> int:
-    """Mensaje final en texto segun el estado."""
+def finish(status: int, advisory: bool = False) -> int:
+    """Mensaje final en texto segun el estado y el modo del hook."""
     if status == 2:
         print("\nFalta una herramienta. Instalala y reintenta (ver README).")
         return 2
     if status == 1:
+        if advisory:
+            print("\n[HALLAZGOS] Hay problemas de lint; el commit sigue en modo consultivo.")
+            return 1
         print("\n[BLOQUEADO] Hay problemas de lint.")
         print("  - Arreglo automatico: python tools/lint.py --fix")
         print('  - Para continuar sin arreglar (commit): python tools/lint.py --skip "motivo"')
@@ -904,9 +907,16 @@ def finish_validate(args: argparse.Namespace, status: int, violations: list[Viol
         summary = ", ".join(
             f"{rule}({count})" for rule, count in sorted(counts.items(), key=lambda item: -item[1])
         )
-        print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
-        hint = '  - Para continuar: --ignore <regla>[:motivo] o --skip "motivo" en el commit'
-        print(hint)
+        if args.hook:
+            print(f"\n[HALLAZGOS] {len(violations)} hallazgo(s): {summary}")
+            print("  El commit sigue; revisa el veredicto tecnico antes de continuar.")
+        else:
+            print(f"\n[BLOQUEADO] {len(violations)} hallazgo(s): {summary}")
+            hint = (
+                '  - Para continuar: --ignore <regla>[:motivo] o '
+                '--skip "motivo" en el commit'
+            )
+            print(hint)
     return report.exit_code
 
 
@@ -1026,7 +1036,7 @@ def lint_all(
         return finish_repo_validate(args, status, violations, scope)
     if args.json:
         return emit_json(status, banned, records, args.hook)
-    return finish(status)
+    return finish(status, args.hook)
 
 
 def is_inside(path: Path) -> bool:
