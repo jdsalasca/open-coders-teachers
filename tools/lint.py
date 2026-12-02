@@ -231,8 +231,8 @@ def print_skip_banner(reason: str, args: argparse.Namespace, status: int) -> Non
     """Separa el veredicto tecnico de la decision consultiva del hook."""
     print("\nTeacher · commit permitido · hay un riesgo de comportamiento")
     print(f"  --skip aplicado: {reason}")
-    print("  Checks omitidos: build y tests nativos.")
-    print("  Analisis estatico ejecutado sobre el indice.")
+    print("  Checks omitidos: build, tests y cobertura.")
+    print("  Checks ejecutados: analisis estatico del indice (detalle en el reporte).")
     print(f"  Veredicto tecnico: {_verdict_name(status)} (exit {status})")
     print("  Decision del hook: permitir (modo consultivo)")
     command = "python tools/lint.py --validate --staged --verify"

@@ -1095,6 +1095,7 @@ def _ordered(violations: list[Violation] | tuple[Violation, ...]) -> list[Violat
     return sorted(
         violations,
         key=lambda item: (
+            ACTIONS.index(action_of(item)),
             not item.blocking,
             item.path,
             item.line,
