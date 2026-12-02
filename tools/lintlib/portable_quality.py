@@ -170,6 +170,7 @@ CONFIG_NAMES = {
     "go.sum",
     "tsconfig.json",
     "project.godot",
+    ".teacher.json",
     "eslint.config.js",
     ".golangci.yml",
     "ruff.toml",
@@ -987,6 +988,7 @@ REQUIRED_TESTS = {
     "go": ("go test",),
     "rust": ("cargo test",),
     "java": ("mvn test", "gradlew test"),
+    "godot": ("godot tests",),
 }
 
 NativeCheck = tuple[int, list[quality.Violation], list[quality.Check], list[str]]
@@ -1329,10 +1331,19 @@ def _rust_commands(folder: Path) -> list[NativeCommand]:
 
 
 def _godot_commands(folder: Path) -> list[NativeCommand]:
-    """Carga headless del proyecto; si falta el binario queda sin verificar."""
-    del folder
+    """Arranque headless y, si existe, el runner de tests del proyecto."""
     binary = "godot" if shutil.which("godot") else "godot4"
-    return [NativeCommand("godot headless", (binary, "--headless", "--quit"))]
+    out = [NativeCommand("godot arranque", (binary, "--headless", "--quit"))]
+    for runner in ("tests/run_tests.gd", "test/run_tests.gd"):
+        if (folder / runner).is_file():
+            out.append(
+                NativeCommand(
+                    "godot tests",
+                    (binary, "--headless", "--script", runner),
+                )
+            )
+            break
+    return out
 
 
 def _java_commands(folder: Path) -> list[NativeCommand]:
@@ -1545,6 +1556,13 @@ def _runner_detail(label: str, output: str) -> str:
     return ""
 
 
+def _zero_godot(output: str, _code: int) -> str:
+    """Runner de Godot: sin evidencia de tests ejecutados."""
+    if re.search(r"(?i)\b0 tests?\b|no tests (?:found|ran)", output):
+        return "no ejecuto tests"
+    return ""
+
+
 def _zero_maven(output: str, _code: int) -> str:
     """Maven o Gradle: sin tests ejecutados."""
     if re.search(r"Tests run: 0|No tests to run", output):
@@ -1560,6 +1578,7 @@ ZERO_TESTS = {
     "npm run test": _zero_npm,
     "mvn test": _zero_maven,
     "gradlew test": _zero_maven,
+    "godot tests": _zero_godot,
 }
 
 
@@ -1684,6 +1703,13 @@ def _guard_checks(
     return status, violations, checks, unverified
 
 
+def _success_detail(project: Project, command: NativeCommand, detail: str) -> str:
+    """Aclara que el arranque de Godot no ejecuta tests."""
+    if project.kind == "godot" and command.label == "godot arranque":
+        return "solo confirma el arranque; no ejecuta tests"
+    return detail
+
+
 def _verify_project(project: Project, root: Path, changed: set[str] | None = None) -> NativeCheck:
     """Ejecuta los comandos nativos del proyecto y reporta cada uno."""
     folder = project.folder.relative_to(root).as_posix() or "."
@@ -1726,7 +1752,13 @@ def _verify_project(project: Project, root: Path, changed: set[str] | None = Non
             status = 1
             continue
         if code == 0:
-            checks.append(quality.Check(command_name, "ok", detail))
+            checks.append(
+                quality.Check(
+                    command_name,
+                    "ok",
+                    _success_detail(project, command, detail),
+                )
+            )
             continue
         detail = _last_line(output)
         checks.append(quality.Check(command_name, "hallazgos", detail))

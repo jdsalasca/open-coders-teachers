@@ -252,18 +252,31 @@ def _python_success(value: ast.AST | None) -> bool:
     return False
 
 
-def _python_terminates(
-    stmts: list[ast.stmt],
-) -> bool:
-    """True si la rama de error no sigue hacia el camino feliz."""
-    for stmt in stmts:
-        if isinstance(stmt, (ast.Raise, ast.Return)):
-            return True
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            name = ast.unparse(stmt.value.func)
-            if name in {"sys.exit", "os._exit"}:
-                return True
+def _python_terminating_stmt(stmt: ast.stmt) -> bool:
+    """True si una sentencia corta por si sola el camino feliz."""
+    if isinstance(stmt, (ast.Raise, ast.Return)):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        return ast.unparse(stmt.value.func) in {"sys.exit", "os._exit"}
+    if isinstance(stmt, ast.If):
+        return bool(
+            stmt.orelse and _python_terminates(stmt.body) and _python_terminates(stmt.orelse)
+        )
+    if isinstance(stmt, ast.With):
+        return _python_terminates(stmt.body)
+    if isinstance(stmt, ast.Try):
+        return bool(stmt.finalbody and _python_terminates(stmt.finalbody))
     return False
+
+
+def _python_terminates(stmts: list[ast.stmt]) -> bool:
+    """True si todas las salidas de la rama cortan el camino feliz.
+
+    Un ``if strict: raise`` no alcanza: con ``strict=False`` la rama sigue y
+    puede llegar al ``return True``. Solo cuenta un ``if`` con ambas ramas
+    terminantes.
+    """
+    return any(_python_terminating_stmt(stmt) for stmt in stmts)
 
 
 def _python_call(node: ast.Try) -> str:
@@ -293,11 +306,7 @@ def _python_handler(
             _python_call(attempt),
             "dentro del except",
         )
-    if (
-        inside
-        or any(isinstance(item, ast.Raise) for item in ast.walk(handler))
-        or _python_terminates(handler.body)
-    ):
+    if _python_terminates(handler.body):
         return None
     after = next(
         (
@@ -330,8 +339,10 @@ def _python_false(text: str, _language: str) -> list[Finding]:
         nodes = _walk_function(node)
         returns = [item for item in nodes if isinstance(item, ast.Return) and item.lineno]
         for attempt in (item for item in nodes if isinstance(item, ast.Try)):
+            inside_try = {id(item) for item in ast.walk(attempt)}
+            outside = [item for item in returns if id(item) not in inside_try]
             for handler in attempt.handlers:
-                finding = _python_handler(attempt, handler, returns)
+                finding = _python_handler(attempt, handler, outside)
                 if finding is not None:
                     out.append(finding)
     return out
@@ -470,49 +481,236 @@ def _false_success(text: str, language: str) -> list[Finding]:
     return checker(text, language)
 
 
-def _outbox_covers(code: str, publish_start: int, event: str) -> bool:
-    """True si un registro durable anterior contiene el evento publicado."""
+def _brace_depth(code: str, position: int) -> int:
+    """Profundidad de llaves en una posicion."""
+    depth = 0
+    for char in code[:position]:
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+    return depth
+
+
+def _outbox_status(code: str, publish_start: int, event: str) -> str:
+    """covered, conditional o missing: alcance del registro durable."""
     tokens = _tokens(event)
     if not tokens:
-        return False
+        return "missing"
+    depth = _brace_depth(code, publish_start)
+    conditional = False
     for record in OUTBOX_CALL.finditer(code[:publish_start]):
-        if tokens & _tokens(record.group("args")):
-            return True
-    return False
+        if not tokens & _tokens(record.group("args")):
+            continue
+        if _brace_depth(code, record.start()) <= depth:
+            return "covered"
+        conditional = True
+    return "conditional" if conditional else "missing"
+
+
+@dataclass
+class _EffectState:
+    """Efectos posibles y garantizados en un punto del flujo."""
+
+    writes: bool = False
+    outbox: frozenset[frozenset[str]] = frozenset()
+
+    def copy(self) -> _EffectState:
+        """Copia independiente para una rama."""
+        return _EffectState(self.writes, self.outbox)
+
+    def merge(self, other: _EffectState) -> _EffectState:
+        """Une dos ramas: escritura posible, outbox garantizado."""
+        return _EffectState(
+            self.writes or other.writes,
+            self.outbox & other.outbox,
+        )
+
+
+def _call_name(call: ast.Call) -> str:
+    """Nombre de la funcion invocada."""
+    return ast.unparse(call.func)
+
+
+def _call_tokens(call: ast.Call) -> frozenset[str]:
+    """Identificadores del primer argumento de una llamada."""
+    if not call.args:
+        return frozenset()
+    return frozenset(_tokens(ast.unparse(call.args[0])))
+
+
+def _effect_call(call: ast.Call, state: _EffectState, out: list[tuple[int, str]]) -> None:
+    """Actualiza el estado con una llamada o registra un publish sin outbox."""
+    name = _call_name(call)
+    tokens = _call_tokens(call)
+    if re.search(r"(?i)outbox|eventstore|saveevent", name):
+        if tokens:
+            state.outbox = state.outbox | {tokens}
+        return
+    if re.search(
+        r"(?:\b(?:repository|repo|dao|db|session|entityManager|tx|prisma|knex)\s*\.\s*"
+        r"(?:save|saveAll|persist|insert|update|delete|add|commit|exec|execContext|query))"
+        r"|\bsave(?:All)?\s*$",
+        name,
+    ):
+        state.writes = True
+        return
+    if (
+        re.search(r"\.(?:publish|emit|produce|dispatch)$", name)
+        and state.writes
+        and not any(tokens & recorded for recorded in state.outbox)
+    ):
+        event = ast.unparse(call.args[0]) if call.args else ""
+        out.append((call.lineno, event))
+
+
+def _scan_if(stmt: ast.If, state: _EffectState, out: list[tuple[int, str]]) -> None:
+    """Ramifica el estado y lo une al final del if."""
+    body = state.copy()
+    _scan_effects(stmt.body, body, out)
+    other = state.copy()
+    _scan_effects(stmt.orelse, other, out)
+    state.writes = body.writes or other.writes
+    state.outbox = body.outbox & other.outbox
+
+
+def _scan_try(stmt: ast.Try, state: _EffectState, out: list[tuple[int, str]]) -> None:
+    """Recorre cada rama del try sin garantizar su salida."""
+    _scan_effects(stmt.body, state.copy(), out)
+    for handler in stmt.handlers:
+        _scan_effects(handler.body, state.copy(), out)
+    _scan_effects(stmt.orelse, state.copy(), out)
+    _scan_effects(stmt.finalbody, state.copy(), out)
+
+
+def _scan_loop(stmt: ast.stmt, state: _EffectState, out: list[tuple[int, str]]) -> None:
+    """Un loop puede no ejecutarse: revisa sus cuerpos sin garantizar estado."""
+    _scan_effects(getattr(stmt, "body", []), state.copy(), out)
+    _scan_effects(getattr(stmt, "orelse", []), state.copy(), out)
+
+
+def _scan_stmt(stmt: ast.stmt, state: _EffectState, out: list[tuple[int, str]]) -> None:
+    """Procesa una sentencia y actualiza el estado de efectos."""
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return
+    if isinstance(stmt, ast.If):
+        _scan_if(stmt, state, out)
+    elif isinstance(stmt, ast.Try):
+        _scan_try(stmt, state, out)
+    elif isinstance(stmt, ast.With):
+        body = state.copy()
+        _scan_effects(stmt.body, body, out)
+        state.writes = body.writes
+        state.outbox = body.outbox
+    elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        _scan_loop(stmt, state, out)
+    else:
+        for child in ast.walk(stmt):
+            if isinstance(child, ast.Call):
+                _effect_call(child, state, out)
+
+
+def _scan_effects(stmts: list[ast.stmt], state: _EffectState, out: list[tuple[int, str]]) -> None:
+    """Recorre sentencias y conserva el estado que garantiza cada efecto."""
+    for stmt in stmts:
+        _scan_stmt(stmt, state, out)
+        if isinstance(stmt, ast.Return):
+            return
+
+
+def _python_outbox_findings(text: str) -> list[Finding]:
+    """Outbox por camino: cubre el evento en todos los caminos que publican."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        functions = [child for child in ast.walk(node) if isinstance(child, ast.Call)]
+        if not any(
+            re.search(
+                r"(?:\b(?:repository|repo|dao|db|session|entityManager|tx|prisma|knex)\s*\.\s*"
+                r"(?:save|saveAll|persist|insert|update|delete|add|commit|exec|execContext|query))"
+                r"|\bsave(?:All)?\s*$",
+                _call_name(call),
+            )
+            for call in functions
+        ):
+            continue
+        _scan_effects(node.body, _EffectState(), out)
+    return [
+        Finding(
+            "escritura-sin-outbox",
+            line,
+            "guarda y publica sin un registro durable del mismo evento; "
+            "si la publicacion falla, el efecto se pierde",
+            (
+                ("entrada", f"escritura previa y evento {event or 'publicado'}"),
+                ("condicion", "la publicacion falla o se reintenta"),
+                (
+                    "actual",
+                    "no hay un registro durable que contenga el evento "
+                    "en todos los caminos que publican",
+                ),
+                (
+                    "esperado",
+                    "guardar el evento en el outbox dentro de la "
+                    "misma transaccion y publicarlo desde ahi",
+                ),
+                ("impacto", "la escritura queda aplicada y el evento se pierde"),
+                (
+                    "prueba",
+                    "hace fallar la publicacion y afirma que el evento "
+                    "queda pendiente en el outbox",
+                ),
+            ),
+        )
+        for line, event in dict.fromkeys(out)
+    ]
 
 
 def _write_without_outbox(text: str, language: str) -> list[Finding]:
     """Guardar y publicar sin registrar el mismo evento de forma durable."""
+    if language == "python":
+        return _python_outbox_findings(text)
     out: list[Finding] = []
     for start, body, offset in _bodies(text, language):
         code = _code(body, language)
         write = WRITE.search(code)
         if write is None:
             continue
+        write_line = _position_line(text, (start, body, offset), write.start())
         for publish in PUBLISH.finditer(code):
             if publish.start() < write.start():
                 continue
             event = publish.group(1).strip()
-            if _outbox_covers(code, publish.start(), event):
+            status = _outbox_status(code, publish.start(), event)
+            if status == "covered":
                 continue
+            conditional = status == "conditional"
             out.append(
                 Finding(
                     "escritura-sin-outbox",
                     _position_line(text, (start, body, offset), publish.start()),
-                    "guarda y publica sin un registro durable del mismo evento; "
+                    "revisa si el outbox cubre todos los caminos que publican; "
+                    "no se puede demostrar el alcance transaccional"
+                    if conditional
+                    else "guarda y publica sin un registro durable del mismo evento; "
                     "si la publicacion falla, el efecto se pierde",
                     (
                         (
                             "entrada",
-                            f"escritura en la linea "
-                            f"{_position_line(text, (start, body, offset), write.start())} "
-                            f"y evento {event or 'publicado'}",
+                            f"escritura en la linea {write_line} y evento {event or 'publicado'}",
                         ),
                         ("condicion", "la publicacion falla o se reintenta"),
                         (
                             "actual",
-                            "el evento se publica fuera de la transaccion "
-                            "sin registro durable que lo contenga",
+                            "el outbox aparece en una rama, no en todos los caminos que publican"
+                            if conditional
+                            else "no hay un registro durable que contenga "
+                            "el evento antes de publicarlo",
                         ),
                         (
                             "esperado",
@@ -526,6 +724,7 @@ def _write_without_outbox(text: str, language: str) -> list[Finding]:
                             "evento queda pendiente en el outbox",
                         ),
                     ),
+                    blocking=not conditional,
                 )
             )
     return out
@@ -582,18 +781,48 @@ def _roundtrip_variable(text: str, language: str) -> list[Finding]:
     ]
 
 
-def _has_cardinality(scope: str, receiver: str) -> bool:
-    """True si el test afirma el tamano de la misma coleccion."""
+def _collection_assertion(scope: str, receiver: str) -> str:
+    """exact, weak o none: qué afirma el test sobre la colección."""
     name = re.escape(receiver)
-    patterns = (
-        rf"len\s*\(\s*{name}\b",
-        rf"\b{name}\s*\.\s*(?:size|count|length)\b",
-        rf"\b{name}\s*\.\s*Count\b",
-        rf"\b(?:size|hasSize|count|toHaveLength)\s*\([^)]*\b{name}\b",
-        rf"\b{name}\b[^\n]*\b(?:size|hasSize|count|length|toHaveLength)\b",
-        rf"\b(?:size|hasSize|count|toHaveLength)\b[^\n]*\b{name}\b",
+    exact = (
+        rf"assertEquals\s*\(\s*(?:List|Set|Arrays)\.of\([^)]*\)\s*,\s*{name}\b",
+        rf"assertEquals\s*\(\s*{name}\s*,\s*(?:List|Set|Arrays)\.of",
+        rf"assertIterableEquals\s*\([^)]*,\s*{name}\b",
+        rf"assertThat\s*\(\s*{name}\s*\)\s*\.\s*"
+        rf"(?:hasSize|containsExactly|containsExactlyInAnyOrder|hasSameSizeAs)\s*\(",
+        rf"assertEquals\s*\(\s*\d+\s*,\s*{name}\s*\.\s*size\s*\(\s*\)\s*\)",
+        rf"assert\w*\s*\(\s*{name}\s*\.\s*size\s*\(\s*\)\s*,\s*\d+",
+        rf"assert\s+len\s*\(\s*{name}\s*\)\s*==\s*\d+",
+        rf"assert\s+{name}\s*\.\s*size\s*\(\s*\)\s*==\s*\d+",
+        rf"assert\w*\s*\(\s*len\s*\(\s*{name}\s*\)\s*,\s*\d+",
+        rf"expect\s*\(\s*{name}\s*\)\s*\.\s*toHaveLength\s*\(\s*\d+\s*\)",
     )
-    return any(re.search(pattern, scope) for pattern in patterns)
+    if any(re.search(pattern, scope) for pattern in exact):
+        return "exact"
+    weak = (
+        rf"assertThat\s*\(\s*{name}\s*\)\s*\.\s*isNotEmpty\b",
+        rf"assertFalse\s*\(\s*{name}\s*\.\s*isEmpty\s*\(\s*\)\s*\)",
+        rf"assertTrue\s*\(\s*!\s*{name}\s*\.\s*isEmpty\s*\(\s*\)\s*\)",
+        rf"assert\w*\s*\(\s*{name}\s*\.\s*size\s*\(\s*\)\s*>\s*0",
+        rf"assertTrue\s*\(\s*!\s*{name}\s*\.",
+    )
+    if any(re.search(pattern, scope) for pattern in weak):
+        return "weak"
+    return "none"
+
+
+def _any_collection_assertion(scope: str) -> str:
+    """exact, weak o none sin un receptor identificable."""
+    if re.search(
+        r"hasSize|containsExactly|toHaveLength|assertIterableEquals|"
+        r"assertEquals\s*\(\s*\d+\s*,\s*\w+\s*\.\s*size\s*\(|"
+        r"assert\s+len\s*\([^)]*\)\s*==\s*\d+",
+        scope,
+    ):
+        return "exact"
+    if re.search(r"isNotEmpty|isEmpty\s*\(\s*\)|size\s*\(\s*\)\s*>\s*0", scope):
+        return "weak"
+    return "none"
 
 
 def _python_test_scopes(text: str) -> list[tuple[int, str]]:
@@ -654,21 +883,26 @@ def _substring_finding(start: int, scope: str, match: re.Match[str]) -> Finding:
 def _findfirst_finding(start: int, scope: str, match: re.Match[str]) -> Finding | None:
     """Hallazgo de findFirst sin cardinalidad en el mismo test."""
     receiver = match.group(1)
-    if _has_cardinality(scope, receiver):
+    assertion = _collection_assertion(scope, receiver)
+    if assertion == "exact":
         return None
     return Finding(
         "assert-findfirst",
         start + scope.count("\n", 0, match.start()),
-        "findFirst puede aceptar un duplicado; afirma la cardinalidad "
+        "el test solo afirma que la coleccion no esta vacia; si el contrato "
+        "exige un unico elemento, afirma la cardinalidad exacta"
+        if assertion == "weak"
+        else "findFirst puede aceptar un duplicado; afirma la cardinalidad "
         "de la misma coleccion en este test",
         (
             ("entrada", f"la coleccion {receiver}"),
             ("condicion", "findFirst devuelve el primero aunque existan el nuevo y el legacy"),
-            ("actual", f"el test no afirma el tamano de {receiver}"),
+            ("actual", f"el test no afirma el tamano exacto de {receiver}"),
             ("esperado", f"afirmar que {receiver} tiene exactamente un elemento"),
             ("impacto", "un duplicado pasa el test y el comportamiento queda ambiguo"),
             ("prueba", f"agrega un duplicado y afirma {receiver}.size() == 1"),
         ),
+        blocking=assertion == "none",
     )
 
 
@@ -693,17 +927,20 @@ def _weak_asserts(text: str, language: str) -> list[Finding]:
             for match in matches
             if (finding := _findfirst_finding(start, code, match)) is not None
         )
-        if (
-            not matches
-            and ".findFirst(" in code
-            and not re.search(r"\b(?:size|hasSize|count|length|len|toHaveLength)\b", code)
-        ):
+        if not matches and ".findFirst(" in code:
+            assertion = _any_collection_assertion(code)
+            if assertion == "exact":
+                continue
+            position = code.index(".findFirst(")
             out.append(
                 Finding(
                     "assert-findfirst",
-                    start + code.count("\n", 0, code.index(".findFirst(")),
-                    "findFirst puede aceptar un duplicado; afirma la cardinalidad "
-                    "de la misma coleccion en este test",
+                    start + code.count("\n", 0, position),
+                    "el test solo afirma que la coleccion no esta vacia; si el "
+                    "contrato exige un unico elemento, afirma la cardinalidad exacta"
+                    if assertion == "weak"
+                    else "findFirst puede aceptar un duplicado; afirma la "
+                    "cardinalidad de la misma coleccion en este test",
                     (
                         ("entrada", "una coleccion encadenada antes de findFirst"),
                         (
@@ -715,6 +952,7 @@ def _weak_asserts(text: str, language: str) -> list[Finding]:
                         ("impacto", "un duplicado pasa el test"),
                         ("prueba", "agrega un duplicado y afirma el tamano exacto"),
                     ),
+                    blocking=assertion == "none",
                 )
             )
     return out

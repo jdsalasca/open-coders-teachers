@@ -3901,6 +3901,305 @@ def test_hook_es_consultivo_y_conserva_el_hallazgo() -> None:
     check(null_item["action"] == "bloqueante", str(null_item))
 
 
+def test_skip_solo_se_consume_en_el_hook() -> None:
+    """Una validacion manual no gasta el permiso; el hook si lo consume."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = _git_repo(Path(tmp))
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname = "x"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        (repo / "f.py").write_text(
+            "def f():\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n    return True\n",
+            encoding="utf-8",
+        )
+        check(run(["git", "add", "-A"], cwd=repo).returncode == 0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            lint.write_skip("motivo del hook", repo)
+        git_dir = lint._effective_git_dir(repo)
+        check(git_dir is not None, "no encontre el directorio git")
+        skip_file = cast(Path, git_dir) / "lint-skip"
+        check(skip_file.exists(), "no se creo el permiso")
+
+        manual = _cli("--project", str(repo), "--validate", "--staged", "--json")
+        check(manual.returncode == 1, f"manual: {manual.returncode} {manual.stdout[-200:]}")
+        check(skip_file.exists(), "la validacion manual consumio el permiso")
+
+        hook = _cli("--project", str(repo), "--hook", "--staged", "--json")
+        check(hook.returncode == 0, f"hook: {hook.returncode} {hook.stdout[-200:]}")
+        check(not skip_file.exists(), "el hook no consumio el permiso")
+        payload = json.loads(hook.stdout)
+        check(payload.get("skip", {}).get("reason") == "motivo del hook", str(payload.get("skip")))
+
+        second = _cli("--project", str(repo), "--hook", "--staged", "--json")
+        check(second.returncode == 0, f"segundo hook: {second.returncode}")
+        check("skip" not in json.loads(second.stdout), "el permiso se uso dos veces")
+
+
+def test_skip_en_repo_activa_fast() -> None:
+    """En el repo propio, el skip apaga build/tests y no la revision estatica."""
+    original = lint.ROOT
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _git_repo(Path(tmp))
+            with contextlib.redirect_stdout(io.StringIO()):
+                lint.write_skip("motivo", repo)
+            lint.ROOT = repo
+            args = argparse.Namespace(
+                staged=True,
+                hook=True,
+                project=None,
+                verify=True,
+                fast=False,
+                skip_reason=None,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                reason = lint._consume_hook_skip(args)
+    finally:
+        lint.ROOT = original
+    check(reason == "motivo", str(reason))
+    check(args.fast, "el skip no activo fast en el repo")
+    check(not args.verify, "el skip no apago la verificacion")
+
+
+def test_staged_guard_no_bloquea_parcial() -> None:
+    """El staging parcial se avisa; el analisis lee el indice."""
+    original = (lint.__dict__["staged_lines"], lint.__dict__["git_files"])
+    try:
+        lint.__dict__["staged_lines"] = lambda: 10
+        lint.__dict__["git_files"] = lambda *_: ["a.py"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = lint.staged_guard(["a.py"])
+    finally:
+        lint.__dict__["staged_lines"] = original[0]
+        lint.__dict__["git_files"] = original[1]
+    check(result is None, "el staging parcial no debe bloquear")
+
+
+def test_review_python_exito_falso_por_rama() -> None:
+    """Un raise condicional no corta todas las salidas del except."""
+    casos = {
+        "if strict raise": (
+            "def f(strict):\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n        if strict:\n"
+            "            raise\n    return True\n",
+            1,
+        ),
+        "try else": (
+            "def f():\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n    else:\n        return True\n",
+            0,
+        ),
+        "raise siempre": (
+            "def f():\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n        raise\n",
+            0,
+        ),
+        "return condicional": (
+            "def f(cond):\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n        if cond:\n"
+            "            return False\n    return True\n",
+            1,
+        ),
+        "ambas ramas terminan": (
+            "def f(cond):\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n        if cond:\n"
+            "            raise\n        return False\n    return True\n",
+            0,
+        ),
+    }
+    for name, (text, esperado) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "f.py").write_text(text, encoding="utf-8")
+            found = review_quality.analyze(root, "python")
+        reglas = [v for v in found if v.rule == "exito-falso"]
+        check(len(reglas) == esperado, f"{name}: {[(v.line) for v in reglas]}")
+
+
+def test_review_outbox_por_camino() -> None:
+    """El outbox cubre solo si esta en todos los caminos que publican."""
+    casos = {
+        "condicional": (
+            "python",
+            "f.py",
+            "def f(flag):\n    repo.save(x)\n    if flag:\n        outbox.save(event)\n"
+            "    publisher.publish(event)\n",
+            1,
+            True,
+        ),
+        "incondicional": (
+            "python",
+            "f.py",
+            "def f():\n    repo.save(x)\n    outbox.save(event)\n    publisher.publish(event)\n",
+            0,
+            True,
+        ),
+        "ramas excluyentes": (
+            "python",
+            "f.py",
+            "def f(flag):\n    if flag:\n        repo.save(x)\n    else:\n"
+            "        publisher.publish(event)\n",
+            0,
+            True,
+        ),
+        "ambas ramas": (
+            "python",
+            "f.py",
+            "def f(flag):\n    repo.save(x)\n    if flag:\n        outbox.save(event)\n"
+            "    else:\n        outbox.save(event)\n    publisher.publish(event)\n",
+            0,
+            True,
+        ),
+        "java condicional": (
+            "java",
+            "A.java",
+            "class A {\n  void f(boolean flag) { repo.save(x); if (flag) { "
+            "outbox.save(event); } publisher.publish(event); }\n}\n",
+            1,
+            False,
+        ),
+    }
+    for name, (language, file_name, text, esperado, blocking) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / file_name).write_text(text, encoding="utf-8")
+            found = [
+                v
+                for v in review_quality.analyze(root, language)
+                if v.rule == "escritura-sin-outbox"
+            ]
+        ok = len(found) == esperado and (not found or found[0].blocking == blocking)
+        check(ok, f"{name}: {[(v.line, v.blocking) for v in found]}")
+
+
+def test_review_findfirst_asserts() -> None:
+    """Leer el tamano no es afirmarlo; la lista exacta si cubre."""
+    casos = {
+        "size descartado": (
+            "class ATest {\n  @Test void t() { int count = items.size(); "
+            "Item i = items.findFirst(); }\n}\n",
+            1,
+            True,
+        ),
+        "lista exacta": (
+            "class ATest {\n  @Test void t() { Item i = items.findFirst(); "
+            "assertEquals(List.of(expected), items); }\n}\n",
+            0,
+            True,
+        ),
+        "size exacto": (
+            "class ATest {\n  @Test void t() { Item i = items.findFirst(); "
+            "assertEquals(1, items.size()); }\n}\n",
+            0,
+            True,
+        ),
+        "no vacio": (
+            "class ATest {\n  @Test void t() { Item i = items.findFirst(); "
+            "assertFalse(items.isEmpty()); }\n}\n",
+            1,
+            False,
+        ),
+    }
+    for name, (text, esperado, blocking) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ATest.java").write_text(text, encoding="utf-8")
+            found = [
+                v for v in review_quality.analyze(root, "java") if v.rule == "assert-findfirst"
+            ]
+        ok = len(found) == esperado and (not found or found[0].blocking == blocking)
+        check(ok, f"{name}: {[(v.line, v.blocking) for v in found]}")
+
+
+def test_repo_index_lee_defecto_staged() -> None:
+    """El repo propio analiza el indice aunque la copia local este corregida."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        path = repo / "python-teacher/app/f.py"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "def f():\n    try:\n        repo.save(x)\n"
+            "    except Exception as e:\n        log(e)\n    return True\n",
+            encoding="utf-8",
+        )
+        _init_repo(repo)
+        _commit_all(repo, "base")
+        path.write_text("def f():\n    return True\n", encoding="utf-8")
+        overlay = portable_quality.materialize_index(repo)
+        check(overlay is not None, "no materializo el indice")
+        overlay = cast(Path, overlay)
+        try:
+            found = lint.overlay_engine(overlay, {"python-teacher/app/f.py"})
+        finally:
+            shutil.rmtree(overlay, ignore_errors=True)
+    check(
+        any(v.rule == "exito-falso" for v in found),
+        str([(v.rule, v.path) for v in found]),
+    )
+
+
+def test_review_profundo_en_ambas_rutas() -> None:
+    """--review produce el mismo hallazgo en worktree y en overlay."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        path = repo / "Java-teacher/src/main/java/app/A.java"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "package app;\nclass A { void f(Request request, Persisted persisted) {\n"
+            "  request.getSiteId();\n  persisted.getSiteId();\n} }\n",
+            encoding="utf-8",
+        )
+        _init_repo(repo)
+        _commit_all(repo, "base")
+        overlay = portable_quality.materialize_head(repo)
+        check(overlay is not None, "no materializo HEAD")
+        overlay = cast(Path, overlay)
+        try:
+            with lint.at_root(repo):
+                worktree = lint.worktree_engine(
+                    {"java": ["Java-teacher/src/main/java/app/A.java"]}, deep=True
+                )
+            overlay_found = lint.overlay_engine(
+                overlay, {"Java-teacher/src/main/java/app/A.java"}, deep=True
+            )
+        finally:
+            shutil.rmtree(overlay, ignore_errors=True)
+    for label, found in (("worktree", worktree), ("overlay", overlay_found)):
+        check(
+            any(v.rule == "fuente-ambigua" for v in found),
+            f"{label}: {[(v.rule, v.path) for v in found]}",
+        )
+
+
+def test_java_convencion_null_por_config() -> None:
+    """La config del proyecto aplica la convencion desde la primera clase."""
+    text = "package app;\nclass A { void f(String x) { if (x == null) { return; } } }\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "src/main/java/app/A.java"
+        path.parent.mkdir(parents=True)
+        path.write_text(text, encoding="utf-8")
+        (root / ".teacher.json").write_text('{"java": {"nullConvention": true}}', encoding="utf-8")
+        found = [v for v in java_quality.analyze(root) if v.rule == "comparacion-null"]
+    check(
+        bool(found) and all(v.blocking for v in found),
+        str([(v.line, v.blocking) for v in found]),
+    )
+
+
+def test_godot_arranque_no_es_test() -> None:
+    """El arranque headless no reemplaza al runner de tests del proyecto."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "project.godot").write_text("", encoding="utf-8")
+        (root / "tests").mkdir()
+        (root / "tests" / "run_tests.gd").write_text("", encoding="utf-8")
+        labels = [command.label for command in portable_quality._godot_commands(root)]
+    check(labels == ["godot arranque", "godot tests"], str(labels))
+    check(portable_quality.REQUIRED_TESTS["godot"] == ("godot tests",), "falta exigir tests")
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):

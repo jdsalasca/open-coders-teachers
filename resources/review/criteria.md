@@ -132,9 +132,9 @@ del caso concreto.
 
 | Regla | Bloquea | Qué comprueba |
 |---|---|---|
-| `exito-falso` | Sí | La rama de error no termina en éxito, aunque el `return` esté fuera del `catch`. |
-| `escritura-sin-outbox` | Sí | El outbox contiene el mismo evento que se publica; una variable homónima no cubre. |
-| `assert-findfirst` | Sí | La cardinalidad se afirma en el mismo test y sobre la misma colección. |
+| `exito-falso` | Sí | Sigue las salidas alcanzables de cada rama: un `raise` condicional no corta el camino que llega al éxito. |
+| `escritura-sin-outbox` | Sí | El outbox contiene el mismo evento en todos los caminos que publican; si solo aparece en una rama, es una pregunta de revisión. |
+| `assert-findfirst` | Sí | La cardinalidad se afirma en el mismo test y sobre la misma colección; una lista exacta también cubre. |
 | `assert-subcadena` | Sí | Los límites numéricos se comparan exactos, no como subcadena. |
 | `comparacion-null` / `null-estatico` | Sí | En Java se usa `isNull(x)`/`nonNull(x)`; si el import estático ya existe, `Objects.isNull(x)` también se corrige. |
 | `serializacion-variable` | No | Serializar y volver a parsear el mismo valor agrega una copia evitable. |
@@ -144,6 +144,22 @@ del caso concreto.
 Una señal sin caso reproducible se emite como **sugerencia** y no cambia el
 veredicto. Un defecto probado se emite como **bloqueante** y trae entrada,
 condición, resultado actual, resultado esperado, impacto y prueba mínima.
+
+### Configuración del proyecto
+
+En Java, `.teacher.json` declara la convención para todo el proyecto:
+
+```json
+{"java": {"nullConvention": true}}
+```
+
+Con esa configuración, una clase nueva sin imports estáticos también recibe
+`comparacion-null` bloqueante. Sin configuración, la regla solo bloquea donde el
+archivo ya usa `isNull`/`nonNull`; en el resto queda como sugerencia.
+
+Godot separa **arranque headless** de **tests**. `--headless --quit` solo
+confirma que el proyecto carga. Para dar por ejecutados los tests, el proyecto
+debe declarar `tests/run_tests.gd`; si no existe, el reporte queda incompleto.
 
 ### Hook y `--skip`
 

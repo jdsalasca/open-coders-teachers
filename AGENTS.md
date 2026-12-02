@@ -232,6 +232,9 @@ una config de arquitectura (`eslint.config.js`, `.golangci.yml`,
 `--project <ruta>` detecta proyectos por manifiesto y extensión
 (`package.json`, `go.mod`, `pyproject.toml`, `requirements.txt`, `pom.xml`,
 `build.gradle`, `Cargo.toml`, `project.godot`) y aplica el baseline portable.
+Un proyecto Java puede declarar convenciones en `.teacher.json`; por ejemplo,
+`{"java": {"nullConvention": true}}` exige `isNull`/`nonNull` en todo el
+proyecto.
 Un root políglota se separa por lenguaje y un workspace Rust se audita una sola
 vez. Además del linter, reporta fuentes de más de 400 líneas y avisa si faltan
 tests, CI o README (los avisos no bloquean). Si el reporte dice que un proyecto

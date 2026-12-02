@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -689,7 +690,17 @@ def _routine_violations(file: JavaFile) -> list[quality.Violation]:
     return out
 
 
-def _null_violations(file: JavaFile) -> list[quality.Violation]:
+def _project_strict_nulls(root: Path) -> bool:
+    """True si el proyecto declara la convencion isNull/nonNull para todo Java."""
+    try:
+        data = json.loads((root / ".teacher.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    java = data.get("java") if isinstance(data, dict) else None
+    return bool(isinstance(java, dict) and java.get("nullConvention"))
+
+
+def _null_violations(file: JavaFile, strict_nulls: bool = False) -> list[quality.Violation]:
     """Comparaciones directas con null, una por cada ocurrencia.
 
     En un predicado (``x -> x != null``) la regla es ``null-lambda``; fuera de
@@ -723,7 +734,7 @@ def _null_violations(file: JavaFile) -> list[quality.Violation]:
                 message,
                 "java",
                 False,
-                blocking=bool(static_imports),
+                blocking=bool(static_imports or strict_nulls),
             )
         )
     for match in NULL_STATIC_RE.finditer(code):
@@ -745,12 +756,12 @@ def _null_violations(file: JavaFile) -> list[quality.Violation]:
     return out
 
 
-def strict_violations(file: JavaFile) -> list[quality.Violation]:
+def strict_violations(file: JavaFile, strict_nulls: bool = False) -> list[quality.Violation]:
     """Reglas de exigencia que no cubre ninguna herramienta externa."""
     out: list[quality.Violation] = _annotation_violations(file)
     out.extend(_construction_violations(file))
     out.extend(_routine_violations(file))
-    out.extend(_null_violations(file))
+    out.extend(_null_violations(file, strict_nulls))
     out.extend(_first_hits(file, FIRST_HIT_RULES))
     out.extend(_secret_violations(file))
     out.extend(_sensitive_random_violations(file))
@@ -769,6 +780,7 @@ def analyze(root: Path) -> list[quality.Violation]:
         for java_type in file.types
         if "@Entity" in java_type.annotations
     }
+    strict_nulls = _project_strict_nulls(root)
     out: list[quality.Violation] = []
     for file in main_files:
         out.extend(layer_violations(file))
@@ -777,7 +789,7 @@ def analyze(root: Path) -> list[quality.Violation]:
         out.extend(mapper_violations(file))
         out.extend(god_file_violations(file))
         out.extend(entity_boundary_violations(file, entities))
-        out.extend(strict_violations(file))
+        out.extend(strict_violations(file, strict_nulls))
     for file in scan_tests(root):
         out.extend(_null_violations(file))
     out.extend(test_violations(root, main_files))

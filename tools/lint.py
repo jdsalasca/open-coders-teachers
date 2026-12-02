@@ -981,7 +981,17 @@ def engine_report(
     return 1, record, engine
 
 
-def lint_all(
+def _missing_gate() -> int | None:
+    """Frena si una carpeta se quedo sin tests, leyendo el arbol activo."""
+    missing = missing_tests()
+    if not missing:
+        return None
+    print("[X] tests obligatorios ausentes:")
+    print("\n".join(missing))
+    return 1
+
+
+def lint_all(  # noqa: C901, PLR0912 - dos modos de arbol
     args: argparse.Namespace,
     by_lang: dict[str, list[str]],
     banned: list[str],
@@ -998,13 +1008,19 @@ def lint_all(
         overlay_root = overlay[0]
         try:
             with at_root(overlay_root):
+                gate = _missing_gate()
+                if gate is not None:
+                    return gate
                 status, records, violations = run_languages(args, by_lang, banned, validate)
-                engine_found = overlay_engine(overlay_root, overlay_paths)
+                engine_found = overlay_engine(overlay_root, overlay_paths, args.review)
         finally:
             shutil.rmtree(overlay_root, ignore_errors=True)
     else:
+        gate = _missing_gate()
+        if gate is not None:
+            return gate
         status, records, violations = run_languages(args, by_lang, banned, validate)
-        engine_found = worktree_engine(by_lang)
+        engine_found = worktree_engine(by_lang, args.review)
     engine_status, engine_record, engine_found = engine_report(
         args, engine_found, len(overlay_paths) or sum(len(paths) for paths in by_lang.values())
     )
@@ -1277,8 +1293,8 @@ def staged_guard(files: list[str]) -> int | None:
     print("[X] archivos staged con cambios sin stagear:")
     for name in mixed:
         print(f"    {name}")
-    print("    El lint mira el arbol de trabajo; stagea todo o separa el cambio.")
-    return 2
+    print("    Se analiza el indice, no la copia local; el commit puede seguir.")
+    return None
 
 
 def add_config_langs(files: list[str], by_lang: dict[str, list[str]]) -> bool:
@@ -1400,11 +1416,6 @@ def repo_mode(args: argparse.Namespace) -> int:
     if files is None or deleted is None:
         print("[X] git no respondio: no pude listar los archivos a revisar.")
         return 2
-    missing = missing_tests()
-    if missing:
-        print("[X] tests obligatorios ausentes:")
-        print("\n".join(missing))
-        return 1
     guard = staged_guard(files) if args.staged else None
     if guard is not None:
         return guard
@@ -1523,6 +1534,19 @@ def run_mode(args: argparse.Namespace) -> int:
     return repo_mode(args)
 
 
+def _consume_hook_skip(args: argparse.Namespace) -> str | None:
+    """Consume el permiso solo en el hook; una validacion manual no lo gasta."""
+    project = Path(args.project) if args.project else None
+    skip_reason = consume_skip(project) if args.staged and args.hook else None
+    if skip_reason:
+        # El analisis estatico sigue; solo se omite build, tests y cobertura.
+        args.verify = False
+        if not args.project:
+            args.fast = True
+    args.skip_reason = skip_reason
+    return skip_reason
+
+
 def main() -> int:
     """Punto de entrada: decide el modo y delega."""
     args = parse_args()
@@ -1533,11 +1557,7 @@ def main() -> int:
     project = Path(args.project) if args.project else None
     if args.skip is not None:
         return write_skip(args.skip, project)
-    skip_reason = consume_skip(project) if args.staged else None
-    if skip_reason:
-        # El analisis estatico sigue; solo se omite la verificacion nativa.
-        args.verify = False
-    args.skip_reason = skip_reason
+    skip_reason = _consume_hook_skip(args)
     status = run_mode(args)
     if skip_reason:
         if not args.json:
