@@ -3645,6 +3645,11 @@ class A {
             if violation.rule in {"comparacion-null", "null-lambda", "null-estatico"}
         ]
         check(len(reglas) == esperado, f"{esperado}: {[(v.rule, v.line) for v in reglas]}")
+        if esperado:
+            check(
+                all(quality.action_of(violation) == "bloqueante" for violation in reglas),
+                str([(v.rule, v.blocking) for v in reglas]),
+            )
 
 
 def test_review_exito_falso_despues_de_catch() -> None:
@@ -3850,7 +3855,10 @@ def test_hook_es_consultivo_y_conserva_el_hallazgo() -> None:
             encoding="utf-8",
         )
         (repo / "src" / "main" / "java" / "app" / "A.java").write_text(
-            "package app;\nclass A {\n  boolean f() {\n"
+            "package app;\n"
+            "import static java.util.Objects.isNull;\n"
+            "import static java.util.Objects.nonNull;\n"
+            "class A {\n  boolean f() {\n"
             "    try { repo.save(x); } catch (Exception e) { log(e); }\n"
             "    return true;\n  }\n"
             "  boolean g(String previous) { return previous != null; }\n}\n",
@@ -3884,10 +3892,13 @@ def test_hook_es_consultivo_y_conserva_el_hallazgo() -> None:
         any(item["rule"] == "exito-falso" for item in payload["violations"]),
         str([item["rule"] for item in payload["violations"]]),
     )
-    check(
-        any(item["rule"] == "comparacion-null" for item in payload["violations"]),
-        str([item["rule"] for item in payload["violations"]]),
+    null_item = next(
+        (item for item in payload["violations"] if item["rule"] == "comparacion-null"),
+        None,
     )
+    if null_item is None:
+        raise AssertionError(str([item["rule"] for item in payload["violations"]]))
+    check(null_item["action"] == "bloqueante", str(null_item))
 
 
 if __name__ == "__main__":
