@@ -612,9 +612,44 @@ def _value_class(source: SourceFile) -> list[quality.Violation]:
 
 JAVA_SAFE_COPY = re.compile(
     r"\b(?:List|Set|Map)\.copyOf\s*\(|"
+    r"\b(?:List|Set|Map)\.of\s*\(|"
     r"\bImmutable(?:List|Set|Map)\s*\.\s*copyOf\s*\(|"
     r"\.toList\s*\(\s*\)"
 )
+
+
+def _ternary_parts(expr: str) -> list[str]:
+    """Ramas de un ternario de primer nivel; la expresion entera si no hay."""
+    depth = 0
+    question = -1
+    for index, char in enumerate(expr):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth = max(0, depth - 1)
+        elif char == "?" and depth == 0 and question < 0:
+            question = index
+        elif char == ":" and depth == 0 and question >= 0:
+            return [expr[question + 1 : index], expr[index + 1 :]]
+    return [expr]
+
+
+def _copy_expression_safe(expr: str, field: str) -> bool:
+    """Cada rama debe copiar y no devolver la coleccion original."""
+    for part in _ternary_parts(expr):
+        if not JAVA_SAFE_COPY.search(part):
+            return False
+        stripped = re.sub(
+            r"(?:List|Set|Map)\.copyOf\([^)]*\)|"
+            r"\.toList\(\s*\)",
+            "",
+            part,
+        )
+        if re.search(rf"\b{re.escape(field)}\b", stripped):
+            return False
+    return True
+
+
 JAVA_COLLECTION_COMPONENT = re.compile(r"^(?:[a-z][\w.]*\.)?(?:List|Set|Map|Collection)<")
 
 
@@ -666,7 +701,7 @@ def _record(source: SourceFile) -> list[quality.Violation]:
         body = _constructor_body(source.text, name, match.end())
         for field in collection:
             assignments = re.findall(rf"(?:this\.)?{re.escape(field)}\s*=\s*([^;]+);", body)
-            if assignments and all(JAVA_SAFE_COPY.search(item) for item in assignments):
+            if assignments and all(_copy_expression_safe(item, field) for item in assignments):
                 continue
             message = (
                 f"`{name}.{field}` expone una coleccion compartida; "

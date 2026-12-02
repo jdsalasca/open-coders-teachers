@@ -201,7 +201,7 @@ el hook de commit. En Go agrega `bodyclose`, `forcetypeassert`, `nilerr`,
 
 Cuando el gate bloquea, lo dice explícito y con la salida:
 
-```
+```text
 [BLOQUEADO] 3 hallazgo(s): gocognit(2), forcetypeassert(1)
   - Para continuar: --ignore <regla> (repetible) o --skip "motivo" en el commit
 ```
@@ -424,7 +424,6 @@ programa y ahí fallar ruidosamente es correcto.
 - Resumen en minúscula, sin punto final, entre 10 y 72 caracteres.
 - Si hay cuerpo, explica **el porqué** (mínimo 20 caracteres).
 - Prohibido atribuir el cambio a un modelo o asistente (`Co-authored-by` / `Signed-off-by`).
-
 
 ### Claves de seguimiento
 

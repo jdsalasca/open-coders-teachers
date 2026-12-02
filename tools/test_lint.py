@@ -3017,6 +3017,11 @@ def test_ts_rutinas() -> None:
             f"export function multi(\n  x: number,\n): number {{\n{body}\n  return x;\n}}\n",
             encoding="utf-8",
         )
+        (root / "FnTypeGeneric.tsx").write_text(
+            f"export function fnType<T extends () => number>(x: T): T {{\n"
+            f"{body}\n  return x;\n}}\n",
+            encoding="utf-8",
+        )
         project = lint.Project(
             "node",
             root,
@@ -3035,6 +3040,7 @@ def test_ts_rutinas() -> None:
                 str(root / "NestedGeneric.tsx"),
                 str(root / "Overload.tsx"),
                 str(root / "Multiline.tsx"),
+                str(root / "FnTypeGeneric.tsx"),
             ],
         )
         found = portable_quality.routine_violations(project, root, "typescript")
@@ -3060,6 +3066,7 @@ def test_ts_rutinas() -> None:
         "NestedGeneric.tsx",
         "Overload.tsx",
         "Multiline.tsx",
+        "FnTypeGeneric.tsx",
     ):
         check(
             any(violation.rule == "rutina-larga" and violation.path == name for violation in found),
@@ -3313,6 +3320,11 @@ def test_java_record_copia_defensiva() -> None:
             "import java.util.*;\nrecord Cart(java.util.List<String> items) {\n}\n",
             1,
         ),
+        "condicional seguro": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { this.items = items == null ? List.of() : List.copyOf(items); }\n}\n",
+            0,
+        ),
     }
     for label, (text, esperados) in casos.items():
         with tempfile.TemporaryDirectory() as tmp:
@@ -3402,6 +3414,100 @@ def test_head_overlay_sin_dependencias_locales() -> None:
                 check((overlay / "vendor").exists() is esperado, f"deps={deps}")
             finally:
                 shutil.rmtree(overlay, ignore_errors=True)
+
+
+def test_cli_verify_test_sin_cambio() -> None:
+    """Un cambio de produccion que ningun test referencia bloquea."""
+    if not (has_tool("ruff") and has_tool("pytest")):
+        skip_test("faltan ruff o pytest")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text(
+            '"""App."""\n\n\ndef total(x: int) -> int:\n    """Total."""\n    return x\n',
+            encoding="utf-8",
+        )
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\nfrom app import total\n\n\ndef test_t() -> None:\n'
+            '    """T."""\n    assert total(1) == 1\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "base")
+        (repo / "app.py").write_text(
+            '"""App."""\n\n\ndef total(x: int) -> int:\n    """Total."""\n'
+            '    if x < 0:\n        raise ValueError("negativo")\n    return x\n',
+            encoding="utf-8",
+        )
+        (repo / "tests" / "test_app.py").write_text(
+            '"""T."""\n\n\ndef test_t() -> None:\n    """T."""\n    assert int("42") == 42\n',
+            encoding="utf-8",
+        )
+        _commit_all(repo, "cambio")
+
+        proc = _cli(
+            "--project",
+            str(repo),
+            "--validate",
+            "--base",
+            "HEAD~1",
+            "--verify",
+            "--ignore",
+            "S101",
+            "--json",
+        )
+
+    payload = json.loads(proc.stdout)
+    check(
+        any(violation["rule"] == "test-sin-cambio" for violation in payload["violations"]),
+        str(payload["violations"]),
+    )
+
+
+def test_node_script_falso_no_es_runner() -> None:
+    """Un script suelto no se acepta como runner de tests."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        (folder / "package.json").write_text(
+            json.dumps({"name": "x", "scripts": {"test": 'node -e "console.log(1)"'}}),
+            encoding="utf-8",
+        )
+        project = lint.Project("node", folder, [])
+        check(portable_quality._node_runner_missing(project), "acepto node -e")
+        (folder / "package.json").write_text(
+            '{"name": "x", "scripts": {"test": "jest"}}', encoding="utf-8"
+        )
+        check(not portable_quality._node_runner_missing(project), "rechazo jest")
+
+
+def test_ignore_no_oculta_incompleto() -> None:
+    """Ignorar el unico hallazgo no convierte en aprobado un control pendiente."""
+    original = portable_quality._run_analysis
+    violation = quality.Violation("app.py", 1, 1, "formato", "formato", "x", "formatter", True)
+
+    def fake(root: Path, options: portable_quality.ValidateOptions) -> portable_quality.Analysis:
+        del root, options
+        return portable_quality.Analysis(1, [violation], [], [], ["mypy ausente"])
+
+    portable_quality._run_analysis = fake
+    buffer = io.StringIO()
+    try:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(buffer):
+            status = portable_quality.portable_validate(
+                Path(tmp),
+                portable_quality.ValidateOptions(ignore=("formato",)),
+                True,
+            )
+    finally:
+        portable_quality._run_analysis = original
+
+    payload = json.loads(buffer.getvalue())
+    check(status == 2, f"esperaba 2, obtuve {status}")
+    check(payload["ok"] is False and payload["verdict"] == "incompleto", str(payload))
 
 
 if __name__ == "__main__":

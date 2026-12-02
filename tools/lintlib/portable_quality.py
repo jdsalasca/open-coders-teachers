@@ -1145,13 +1145,18 @@ def _ts_body_brace(code: str, start: int) -> int:
 def _ts_generic_end(code: str, start: int) -> int:
     """Posicion despues del ``>`` que cierra un generico balanceado."""
     depth = 0
-    for index in range(start, len(code)):
+    index = start
+    while index < len(code):
+        if code.startswith("=>", index):
+            index += 2
+            continue
         if code[index] == "<":
             depth += 1
         elif code[index] == ">":
             depth -= 1
             if depth == 0:
                 return index + 1
+        index += 1
     return -1
 
 
@@ -1577,7 +1582,47 @@ def _test_outcome(
     return _zero_tests(label, output, code or 0), _runner_detail(label, output)
 
 
-def _verify_project(project: Project, root: Path) -> NativeCheck:
+NODE_RUNNER = re.compile(
+    r"\b(?:jest|vitest|mocha|ava|tap|playwright|karma|uvu|jasmine|"
+    r"node\s+--test|web-test-runner)\b",
+    re.IGNORECASE,
+)
+
+
+def _node_runner_missing(project: Project) -> bool:
+    """True si el script de test no invoca un runner conocido."""
+    script = _package_scripts(project.folder).get("test", "")
+    return bool(script) and not NODE_RUNNER.search(script)
+
+
+def _guard_checks(
+    project: Project, root: Path, changed: set[str]
+) -> tuple[int, list[quality.Violation], list[quality.Check], list[str]]:
+    """Controles obligatorios: tests declarados, runner y cambio ejercitado."""
+    folder = project.folder.relative_to(root).as_posix() or "."
+    name = f"{project.kind}:{folder}:verificacion"
+    status = 0
+    violations: list[quality.Violation] = []
+    checks: list[quality.Check] = []
+    unverified: list[str] = []
+    missing = _missing_tests(project, _native_commands(project))
+    if missing:
+        checks.append(quality.Check(name, "incompleto", missing))
+        unverified.append(f"{name}: {missing}")
+        status = max(status, 2)
+    if project.kind == "node" and _node_runner_missing(project):
+        detail = "el script de test no invoca un runner conocido"
+        checks.append(quality.Check(name, "incompleto", detail))
+        unverified.append(f"{name}: {detail}")
+        status = max(status, 2)
+    if changed:
+        violations.extend(_tests_touch_changes(project, root, changed))
+        if violations:
+            status = 1
+    return status, violations, checks, unverified
+
+
+def _verify_project(project: Project, root: Path, changed: set[str] | None = None) -> NativeCheck:
     """Ejecuta los comandos nativos del proyecto y reporta cada uno."""
     folder = project.folder.relative_to(root).as_posix() or "."
     name = f"{project.kind}:{folder}:verificacion"
@@ -1585,7 +1630,6 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
     if not commands:
         check = quality.Check(name, "incompleto", "sin comando declarado")
         return 2, [], [check], [f"{name}: sin comando de tests o build"]
-    missing = _missing_tests(project, commands)
     prefix = project_prefix(project, root)
     status = 0
     violations: list[quality.Violation] = []
@@ -1637,10 +1681,13 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
             )
         )
         status = 1
-    if missing:
-        checks.append(quality.Check(name, "incompleto", missing))
-        unverified.append(f"{name}: {missing}")
-        status = max(status, 2)
+    guard_status, guard_found, guard_checks, guard_unverified = _guard_checks(
+        project, root, changed or set()
+    )
+    status = max(status, guard_status)
+    violations.extend(guard_found)
+    checks.extend(guard_checks)
+    unverified.extend(guard_unverified)
     return status, violations, checks, unverified
 
 
@@ -1672,8 +1719,62 @@ def _merge_projects(base: list[Project], extra: list[Project]) -> list[Project]:
     return out
 
 
+def _test_files(project: Project) -> list[Path]:
+    """Tests del proyecto, con su lenguaje."""
+    return [
+        Path(path)
+        for path in project.files
+        if test_quality._is_test("python", Path(path))
+        or test_quality._is_test("typescript", Path(path))
+    ]
+
+
+def _tests_touch_changes(
+    project: Project, root: Path, changed: set[str]
+) -> list[quality.Violation]:
+    """Cada fuente de produccion cambiada debe aparecer en algun test."""
+    tests = _test_files(project)
+    if not tests:
+        return []
+    texts = [
+        test_quality._code_only(path.read_text(encoding="utf-8", errors="replace"), "python")
+        for path in tests
+    ]
+    out: list[quality.Violation] = []
+    prefix = project_prefix(project, root)
+    for path in sorted(changed):
+        absolute = root / path
+        if not absolute.is_file() or not absolute.is_relative_to(project.folder):
+            continue
+        relative = absolute.relative_to(project.folder)
+        if test_quality._is_test("python", relative) or test_quality._is_test(
+            "typescript", relative
+        ):
+            continue
+        if relative.suffix not in {".py", ".ts", ".tsx"}:
+            continue
+        module = relative.stem
+        if any(re.search(rf"\b{re.escape(module)}\b", text) for text in texts):
+            continue
+        out.append(
+            quality.Violation(
+                f"{prefix}/{relative.as_posix()}" if prefix else relative.as_posix(),
+                1,
+                1,
+                "tests",
+                "test-sin-cambio",
+                f"ningun test referencia {module}; el cambio de produccion queda sin prueba",
+                "verify",
+                False,
+            )
+        )
+    return out
+
+
 def _verify_all(
-    projects: list[Project], root: Path
+    projects: list[Project],
+    root: Path,
+    changed: set[str] | None = None,
 ) -> tuple[int, list[quality.Violation], list[quality.Check], list[str]]:
     """Ejecuta los comandos nativos de cada proyecto y acumula el resultado."""
     status = 0
@@ -1681,7 +1782,9 @@ def _verify_all(
     checks: list[quality.Check] = []
     unverified: list[str] = []
     for project in projects:
-        project_status, found, project_checks, project_unverified = _verify_project(project, root)
+        project_status, found, project_checks, project_unverified = _verify_project(
+            project, root, changed or set()
+        )
         status = max(status, project_status)
         violations.extend(found)
         checks.extend(project_checks)
@@ -1721,7 +1824,9 @@ def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False)
         ]
     checks.append(_verification_note(verify))
     if verify:
-        verify_status, found, verify_checks, verify_unverified = _verify_all(scoped, overlay)
+        verify_status, found, verify_checks, verify_unverified = _verify_all(
+            scoped, overlay, scope.changed
+        )
         status = max(status, verify_status)
         violations.extend(found)
         checks.extend(verify_checks)
@@ -1939,6 +2044,9 @@ def portable_validate(path: Path, options: ValidateOptions, as_json: bool) -> in
     status, violations, ignored = _apply_ignores(
         analysis.status, analysis.violations, ignored_rules
     )
+    # Una excepcion de estilo no convierte un control pendiente en aprobado.
+    if status == 0 and analysis.unverified:
+        status = 2
     report = quality.Report(
         violations=violations,
         status=status,
