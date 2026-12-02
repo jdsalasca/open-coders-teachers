@@ -3594,6 +3594,59 @@ def test_tests_touch_changes_suite_completa() -> None:
         check(len(found) == 1 and found[0].rule == "test-sin-cambio", str(found))
 
 
+def test_java_convencion_null_en_produccion() -> None:
+    """La convencion isNull/nonNull se exige en src/main, no solo en tests."""
+    defectuoso = """package app;
+
+import static java.util.Objects.isNull;
+import static java.util.Objects.nonNull;
+import java.util.Map;
+import java.util.Objects;
+
+class A {
+  void f(Map<String, String> canonical, String attribute) {
+    canonical.forEach((key, range) -> {
+      final var previous = canonical.putIfAbsent(key, range);
+      if (previous != null && !previous.equals(range)) {
+        return;
+      }
+    });
+    String value = attribute == null ? "" : attribute;
+    if (Objects.nonNull(attribute)) {
+      return;
+    }
+  }
+}
+"""
+    correcto = """package app;
+
+import static java.util.Objects.isNull;
+import static java.util.Objects.nonNull;
+
+class A {
+  void f(String attribute, String previous) {
+    if (nonNull(previous) && !previous.equals(attribute)) {
+      return;
+    }
+    String value = isNull(attribute) ? "" : attribute;
+  }
+}
+"""
+    for text, esperado in ((defectuoso, 3), (correcto, 0)):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "src" / "main" / "java" / "app" / "A.java"
+            path.parent.mkdir(parents=True)
+            path.write_text(text, encoding="utf-8")
+            found = java_quality.analyze(root)
+        reglas = [
+            violation
+            for violation in found
+            if violation.rule in {"comparacion-null", "null-lambda", "null-estatico"}
+        ]
+        check(len(reglas) == esperado, f"{esperado}: {[(v.rule, v.line) for v in reglas]}")
+
+
 def test_review_exito_falso_despues_de_catch() -> None:
     """El exito fuera del catch tambien es un exito falso; el arreglo queda limpio."""
     defectuosos = {
@@ -3799,7 +3852,8 @@ def test_hook_es_consultivo_y_conserva_el_hallazgo() -> None:
         (repo / "src" / "main" / "java" / "app" / "A.java").write_text(
             "package app;\nclass A {\n  boolean f() {\n"
             "    try { repo.save(x); } catch (Exception e) { log(e); }\n"
-            "    return true;\n  }\n}\n",
+            "    return true;\n  }\n"
+            "  boolean g(String previous) { return previous != null; }\n}\n",
             encoding="utf-8",
         )
         check(run(["git", "init", "-q"], cwd=repo).returncode == 0, "git init fallo")
@@ -3828,6 +3882,10 @@ def test_hook_es_consultivo_y_conserva_el_hallazgo() -> None:
     check(payload["hook_decision"] == "permitir", str(payload["hook_decision"]))
     check(
         any(item["rule"] == "exito-falso" for item in payload["violations"]),
+        str([item["rule"] for item in payload["violations"]]),
+    )
+    check(
+        any(item["rule"] == "comparacion-null" for item in payload["violations"]),
         str([item["rule"] for item in payload["violations"]]),
     )
 

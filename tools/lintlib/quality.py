@@ -937,6 +937,9 @@ _BLOCKING_RULES = {
     "escritura-sin-outbox",
     "assert-findfirst",
     "assert-subcadena",
+    "comparacion-null",
+    "null-lambda",
+    "null-estatico",
     "sin-tests-ejecutados",
     "comando-falla",
 }

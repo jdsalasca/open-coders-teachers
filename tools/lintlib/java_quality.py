@@ -54,6 +54,7 @@ STRING_FORMAT = Rule("calidad", "string-format")
 OPTIONAL_PRESENT = Rule("calidad", "optional-is-present")
 NULL_LAMBDA = Rule("calidad", "null-lambda")
 NULL_COMPARISON = Rule("calidad", "comparacion-null")
+NULL_STATIC = Rule("calidad", "null-estatico")
 OBJECTMAPPER_MANUAL = Rule("calidad", "serializador-manual")
 DOONNEXT_SIDE_EFFECT = Rule("calidad", "doonnext-side-effect")
 CLIENT_IN_LOOP = Rule("calidad", "cliente-en-loop")
@@ -409,6 +410,7 @@ NULL_COMPARISON_RE = re.compile(
     r"(?:==|!=)\s*(?:[\s()]|\([^()]*\))*null\s*\)*"
     r"|\bnull\s*\)*\s*(?:==|!=)"
 )
+NULL_STATIC_RE = re.compile(r"\bObjects\s*\.\s*(isNull|nonNull)\s*\(")
 SENSITIVE_NAME_RE = re.compile(r"(?i)(token|secret|password|session|nonce)")
 DOONNEXT_RE = re.compile(
     r"\.\s*doOnNext\s*\(\s*\w+\s*->\s*[^)]*\.(?:add|set|put|remove|sort|clear)\s*\("
@@ -575,7 +577,9 @@ def _java_code(text: str) -> str:
 NULL_COMPARISON_MESSAGE = (
     "compara con isNull(x)/nonNull(x) e importa java.util.Objects de forma estatica"
 )
+NULL_COMPARISON_MESSAGE_STATIC = "usa el import estatico ya declarado: isNull(x) o nonNull(x)"
 NULL_LAMBDA_MESSAGE = "en un predicado usa Objects::isNull o Objects::nonNull"
+NULL_STATIC_MESSAGE = "usa {name}(x) del import estatico en vez de Objects.{name}(x)"
 
 
 def _java_block(code: str, open_at: int) -> str:
@@ -692,16 +696,42 @@ def _null_violations(file: JavaFile) -> list[quality.Violation]:
     el, ``comparacion-null``. Se mira el codigo sin comentarios ni literales.
     """
     code = _java_code(file.text)
+    static_imports = {
+        path.rsplit(".", 1)[-1]
+        for path, _ in file.imports
+        if path in {"java.util.Objects.isNull", "java.util.Objects.nonNull"}
+    }
     out: list[quality.Violation] = []
     for match in NULL_COMPARISON_RE.finditer(code):
         before = code[max(0, match.start() - 40) : match.start()]
         rule = NULL_LAMBDA if re.search(r"->\s*\w+\s*$", before) else NULL_COMPARISON
-        message = NULL_LAMBDA_MESSAGE if rule is NULL_LAMBDA else NULL_COMPARISON_MESSAGE
+        if rule is NULL_LAMBDA:
+            message = NULL_LAMBDA_MESSAGE
+        elif static_imports:
+            message = NULL_COMPARISON_MESSAGE_STATIC
+        else:
+            message = NULL_COMPARISON_MESSAGE
         line = _line(code, match.start())
         column = match.start() - code.rfind("\n", 0, match.start())
         out.append(
             quality.Violation(
                 file.relative, line, column, rule.category, rule.name, message, "java", False
+            )
+        )
+    for match in NULL_STATIC_RE.finditer(code):
+        name = match.group(1)
+        if name not in static_imports:
+            continue
+        out.append(
+            quality.Violation(
+                file.relative,
+                _line(code, match.start()),
+                match.start() - code.rfind("\n", 0, match.start()),
+                NULL_STATIC.category,
+                NULL_STATIC.name,
+                NULL_STATIC_MESSAGE.format(name=name),
+                "java",
+                False,
             )
         )
     return out
