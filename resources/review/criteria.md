@@ -127,7 +127,8 @@ si:** el test es correcto pero se puede simplificar.
 ## Reglas ejecutables
 
 El contrato no queda solo en este documento. `tools/lintlib/review_quality.py`
-lo ejecuta y cada hallazgo lleva la evidencia del caso concreto.
+y `tools/lintlib/java_quality.py` lo ejecutan, y cada hallazgo lleva la evidencia
+del caso concreto.
 
 | Regla | Bloquea | Qué comprueba |
 |---|---|---|
@@ -135,6 +136,7 @@ lo ejecuta y cada hallazgo lleva la evidencia del caso concreto.
 | `escritura-sin-outbox` | Sí | El outbox contiene el mismo evento que se publica; una variable homónima no cubre. |
 | `assert-findfirst` | Sí | La cardinalidad se afirma en el mismo test y sobre la misma colección. |
 | `assert-subcadena` | Sí | Los límites numéricos se comparan exactos, no como subcadena. |
+| `comparacion-null` / `null-estatico` | Sí | En Java se usa `isNull(x)`/`nonNull(x)`; si el import estático ya existe, `Objects.isNull(x)` también se corrige. |
 | `serializacion-variable` | No | Serializar y volver a parsear el mismo valor agrega una copia evitable. |
 | `fuente-ambigua` | No, solo `--review` | Dos fuentes de site sin una resolución efectiva. |
 | `cache-sin-orden` | No, solo `--review` | Una respuesta async escribe estado sin guarda de versión. |
@@ -201,3 +203,4 @@ No cambia el contrato.
 - [ ] No repetí lo que el owner ya declaró en el PR.
 - [ ] El arreglo propuesto es el más chico que resuelve el caso.
 - [ ] Los nombres propuestos respetan la convención del repo.
+- [ ] Las convenciones declaradas se verifican también donde el linter externo no llega.

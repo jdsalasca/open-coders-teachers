@@ -235,6 +235,10 @@ git commit ...
 El skip se liga al árbol staged, caduca en 10 minutos y el análisis estático se
 ejecuta igual. Si el árbol cambió, corre la revisión normal.
 
+El pre-push global corre Teacher contra la base de la PR y **bloquea** los
+hallazgos `bloqueante` antes de que el código salga de la máquina. Bypass
+explícito y con nombre: `TEACHER_ALLOW_PUSH=1`.
+
 ## Testing y TDD
 
 Primero el test que falla, después el código que lo hace pasar. El runner

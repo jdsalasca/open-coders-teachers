@@ -214,6 +214,9 @@ revisión:
 - El contrato también se ejecuta: `review_quality` detecta éxito falso aunque el
   `return` esté fuera del `catch`, exige que el outbox contenga el evento
   publicado y afirma la cardinalidad de `findFirst` en el mismo test.
+- En Java, si el archivo ya importa `isNull`/`nonNull`, una comparación directa
+  con `null` es bloqueante. `Objects.isNull(x)` también se cambia por el import
+  estático.
 - `--hook` es consultivo: informa el veredicto y permite el commit. La
   validación manual y CI conservan sus códigos de salida.
 
