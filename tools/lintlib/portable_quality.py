@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -755,19 +756,21 @@ def _heavy_dirs(root: Path) -> list[Path]:
     return found
 
 
-def _link_heavy(root: Path, temp: Path) -> None:
-    """Enlaza node_modules/target/etc. para que las herramientas los encuentren."""
+def _link_heavy(root: Path, temp: Path, deps: bool = True) -> None:
+    """Enlaza dependencias locales; en verificacion estricta no se enlazan."""
+    if not deps:
+        return
     for heavy in _heavy_dirs(root):
         target = temp / heavy.relative_to(root)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.symlink_to(heavy, target_is_directory=True)
 
 
-def _index_overlay(root: Path) -> Path | None:
+def _index_overlay(root: Path, deps: bool = True) -> Path | None:
     """Materializa el indice en un temporal con symlinks a las dependencias."""
     temp = Path(tempfile.mkdtemp(prefix="teacher-index-")).resolve()
     try:
-        _link_heavy(root, temp)
+        _link_heavy(root, temp, deps)
         result = subprocess.run(  # noqa: S603 - argumentos fijos, sin shell
             ["git", "checkout-index", "-a", "--prefix", f"{temp}/"],  # noqa: S607
             cwd=root,
@@ -845,7 +848,7 @@ def _write_blobs(root: Path, temp: Path, entries: list[tuple[str, str, str]]) ->
         proc.wait(timeout=30)
 
 
-def _ref_overlay(root: Path, ref: str) -> Path | None:
+def _ref_overlay(root: Path, ref: str, deps: bool = True) -> Path | None:
     """Materializa un commit sin aplicar ``export-ignore`` ni otros filtros."""
     temp = Path(tempfile.mkdtemp(prefix="teacher-head-")).resolve()
     try:
@@ -853,7 +856,7 @@ def _ref_overlay(root: Path, ref: str) -> Path | None:
         if entries is None or not _write_blobs(root, temp, entries):
             shutil.rmtree(temp, ignore_errors=True)
             return None
-        _link_heavy(root, temp)
+        _link_heavy(root, temp, deps)
     except (OSError, subprocess.SubprocessError):
         shutil.rmtree(temp, ignore_errors=True)
         return None
@@ -1139,20 +1142,97 @@ def _ts_body_brace(code: str, start: int) -> int:
     return -1
 
 
-def _ts_functional(code: str) -> dict[int, tuple[str, int, int, int]]:
-    """Funciones declaradas y flechas con nombre."""
+def _ts_generic_end(code: str, start: int) -> int:
+    """Posicion despues del ``>`` que cierra un generico balanceado."""
+    depth = 0
+    for index in range(start, len(code)):
+        if code[index] == "<":
+            depth += 1
+        elif code[index] == ">":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return -1
+
+
+def _ts_paren_end(code: str, start: int) -> int:
+    """Posicion del ``)`` que cierra la lista de parametros."""
+    depth = 0
+    for index in range(start, len(code)):
+        if code[index] == "(":
+            depth += 1
+        elif code[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return -1
+
+
+def _ts_skip_space(code: str, start: int) -> int:
+    """Primera posicion no blanca desde ``start``."""
+    index = start
+    while index < len(code) and code[index] in " \t\n\r":
+        index += 1
+    return index
+
+
+def _ts_signed_body(code: str, start: int) -> int:
+    """Llave del cuerpo, cortando en sobrecarga y saltando tipos de retorno."""
+    brace = code.find("{", start)
+    semicolon = code.find(";", start)
+    if semicolon >= 0 and (brace < 0 or semicolon < brace):
+        return -1
+    return _ts_body_brace(code, start)
+
+
+def _ts_declarations(code: str) -> dict[int, tuple[str, int, int, int]]:
+    """Funciones declaradas, con genericos y firmas multilinea."""
     out: dict[int, tuple[str, int, int, int]] = {}
-    for match in TS_FUNCTION.finditer(code):
-        close = code.find(")", match.end())
-        brace = _ts_body_brace(code, close + 1) if close >= 0 else -1
-        if brace >= 0:
-            out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
-    for match in TS_ARROW.finditer(code):
-        arrow_at = code.find("=>", match.start())
-        brace = _ts_arrow_brace(code, arrow_at) if arrow_at >= 0 else -1
+    for match in re.finditer(r"\bfunction\s+(\w+)", code):
+        pos = _ts_skip_space(code, match.end())
+        if pos < len(code) and code[pos] == "<":
+            pos = _ts_generic_end(code, pos)
+            if pos < 0:
+                continue
+            pos = _ts_skip_space(code, pos)
+        if pos >= len(code) or code[pos] != "(":
+            continue
+        close = _ts_paren_end(code, pos)
+        if close < 0:
+            continue
+        brace = _ts_signed_body(code, close + 1)
         if brace >= 0:
             out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
     return out
+
+
+def _ts_arrows(code: str) -> dict[int, tuple[str, int, int, int]]:
+    """Flechas con nombre, incluidas las de genericos anidados."""
+    out: dict[int, tuple[str, int, int, int]] = {}
+    for match in re.finditer(r"(?:const|let|var)\s+(\w+)\s*=", code):
+        pos = _ts_skip_space(code, match.end())
+        if pos < len(code) and code[pos] == "<":
+            pos = _ts_generic_end(code, pos)
+            if pos < 0:
+                continue
+            pos = _ts_skip_space(code, pos)
+        if pos >= len(code) or code[pos] != "(":
+            continue
+        close = _ts_paren_end(code, pos)
+        if close < 0:
+            continue
+        arrow = code.find("=>", close + 1)
+        brace = _ts_arrow_brace(code, arrow) if arrow >= 0 else -1
+        if brace >= 0:
+            out[brace] = _ts_metrics(code, brace, match.group(1), match.start())
+    return out
+
+
+def _ts_functional(code: str) -> dict[int, tuple[str, int, int, int]]:
+    """Funciones declaradas y flechas, por separado."""
+    found = _ts_declarations(code)
+    found.update(_ts_arrows(code))
+    return found
 
 
 def _ts_methods(code: str) -> dict[int, tuple[str, int, int, int]]:
@@ -1353,7 +1433,7 @@ def _zero_cargo(output: str, _code: int) -> str:
 def _npm_report(output: str) -> tuple[int, int] | None:
     """(ejecutados, omitidos) de un reporte estructurado del runner."""
     jest = re.search(r"Tests:\s+(\d+) passed", output, re.IGNORECASE)
-    if jest and re.search(r"Test Suites:|Ran all test suites|Snapshots:|Time:", output):
+    if jest and "Test Suites:" in output:
         skipped = re.search(r"(\d+) skipped", output)
         return int(jest.group(1)), int(skipped.group(1)) if skipped else 0
     vitest = re.search(r"Tests\s+(\d+) passed", output)
@@ -1361,11 +1441,11 @@ def _npm_report(output: str) -> tuple[int, int] | None:
         skipped = re.search(r"(\d+) skipped", output)
         return int(vitest.group(1)), int(skipped.group(1)) if skipped else 0
     mocha = re.search(r"(\d+) passing", output)
-    if mocha and re.search(r"\d+ms|failing|pending", output):
+    if mocha and re.search(r"\d+ms", output) and re.search(r"failing|pending", output):
         skipped = re.search(r"(\d+) pending", output)
         return int(mocha.group(1)), int(skipped.group(1)) if skipped else 0
     node_spec = re.search(r"(?:ℹ|i)\s*pass\s+(\d+)", output)
-    if node_spec:
+    if node_spec and re.search(r"(?:ℹ|i)\s*tests\s+(\d+)", output):
         skipped = re.search(r"(?:ℹ|i)\s*skipped\s+(\d+)", output)
         return int(node_spec.group(1)), int(skipped.group(1)) if skipped else 0
     tests = re.search(r"# tests (\d+)", output)
@@ -1391,6 +1471,39 @@ def _zero_npm(output: str, _code: int) -> str:
     if ran:
         return ""
     return "todos los tests se omitieron" if skipped else "no ejecuto tests"
+
+
+def _pytest_report(path: Path) -> tuple[int, int, int] | None:
+    """(aprobados, omitidos, fallidos) del JUnit XML que escribe pytest."""
+    try:
+        root = ET.parse(path).getroot()  # noqa: S314 - reporte propio
+    except (OSError, ET.ParseError):
+        return None
+    tests = failures = errors = skipped = 0
+    for suite in root.iter("testsuite"):
+        tests += int(suite.attrib.get("tests", "0"))
+        failures += int(suite.attrib.get("failures", "0"))
+        errors += int(suite.attrib.get("errors", "0"))
+        skipped += int(suite.attrib.get("skipped", "0"))
+    return max(0, tests - failures - errors - skipped), skipped, failures + errors
+
+
+def _pytest_zero(report: tuple[int, int, int] | None) -> str:
+    """Motivo si el reporte JUnit no acredita ningun pase real."""
+    if report is None:
+        return "sin reporte de tests"
+    passed, _skipped, failed = report
+    if failed:
+        return "hubo tests fallidos"
+    return "" if passed else "no aprobo ningun test"
+
+
+def _pytest_detail(report: tuple[int, int, int] | None) -> str:
+    """Conteos del reporte JUnit para el check."""
+    if report is None:
+        return ""
+    passed, skipped, failed = report
+    return f"{passed} passed, {skipped} skipped, {failed} failed"
 
 
 def _runner_detail(label: str, output: str) -> str:
@@ -1438,6 +1551,32 @@ def _zero_tests(label: str, output: str, code: int) -> str:
     return checker(output, code) if checker else ""
 
 
+def _pytest_command(command: NativeCommand) -> tuple[NativeCommand, Path | None]:
+    """Agrega el reporte JUnit a pytest y devuelve su ruta temporal."""
+    if command.label != "pytest":
+        return command, None
+    handle, name = tempfile.mkstemp(prefix="teacher-pytest-", suffix=".xml")
+    os.close(handle)
+    path = Path(name)
+    path.unlink(missing_ok=True)
+    return NativeCommand(command.label, (*command.argv, f"--junitxml={path}")), path
+
+
+def _test_outcome(
+    label: str, code: int | None, output: str, report_path: Path | None
+) -> tuple[str, str]:
+    """Motivo de bloqueo y detalle a partir del reporte estructurado o del texto."""
+    if report_path is not None and code in {0, 5}:
+        report = _pytest_report(report_path)
+        zero = (
+            _pytest_zero(report)
+            if report
+            else ("no recolecto tests" if code == 5 else "sin reporte de tests")
+        )
+        return zero, _pytest_detail(report)
+    return _zero_tests(label, output, code or 0), _runner_detail(label, output)
+
+
 def _verify_project(project: Project, root: Path) -> NativeCheck:
     """Ejecuta los comandos nativos del proyecto y reporta cada uno."""
     folder = project.folder.relative_to(root).as_posix() or "."
@@ -1453,14 +1592,17 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
     checks: list[quality.Check] = []
     unverified: list[str] = []
     for command in commands:
-        code, output = _run_native(command, project.folder)
         command_name = f"{project.kind}:{folder}:{command.label}"
+        prepared, report_path = _pytest_command(command)
+        code, output = _run_native(prepared, project.folder)
+        zero, detail = _test_outcome(command.label, code, output, report_path)
+        if report_path is not None:
+            report_path.unlink(missing_ok=True)
         if code is None:
             checks.append(quality.Check(command_name, "incompleto", "herramienta ausente"))
             unverified.append(f"{command_name}: herramienta ausente")
             status = max(status, 2)
             continue
-        zero = _zero_tests(command.label, output, code)
         if zero:
             checks.append(quality.Check(command_name, "hallazgos", zero))
             violations.append(
@@ -1478,7 +1620,7 @@ def _verify_project(project: Project, root: Path) -> NativeCheck:
             status = 1
             continue
         if code == 0:
-            checks.append(quality.Check(command_name, "ok", _runner_detail(command.label, output)))
+            checks.append(quality.Check(command_name, "ok", detail))
             continue
         detail = _last_line(output)
         checks.append(quality.Check(command_name, "hallazgos", detail))
@@ -1610,14 +1752,23 @@ def _removed_paths(root: Path, *revision: str) -> list[str]:
     return out
 
 
-def materialize_index(root: Path) -> Path | None:
+def materialize_index(root: Path, deps: bool = True) -> Path | None:
     """Arbol del indice para analizar; None si git falla."""
-    return _index_overlay(root)
+    return _index_overlay(root, deps)
 
 
-def materialize_head(root: Path) -> Path | None:
+def materialize_head(root: Path, deps: bool = True) -> Path | None:
     """Arbol de HEAD para analizar; None si git falla."""
-    return _ref_overlay(root, "HEAD")
+    return _ref_overlay(root, "HEAD", deps)
+
+
+def _with_dependency_note(analysis: Analysis, root: Path, verify: bool) -> Analysis:
+    """En verificacion estricta, dependencias locales dejan el resultado incompleto."""
+    if not verify or not _heavy_dirs(root):
+        return analysis
+    note = "dependencias locales excluidas: resuelvelas desde el lockfile en un entorno aislado"
+    status = 1 if analysis.violations else 2
+    return replace(analysis, status=status, unverified=[*analysis.unverified, note])
 
 
 def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
@@ -1627,7 +1778,7 @@ def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
         return Analysis(2, [], [], [], ["git no pudo comparar el indice"])
     if not staged_files:
         return Analysis(0, [], [], [], [])
-    overlay = _index_overlay(root)
+    overlay = _index_overlay(root, deps=not verify)
     if overlay is None:
         return Analysis(2, [], [], [], ["git no pudo materializar el indice"])
     try:
@@ -1645,7 +1796,9 @@ def _staged_analysis(root: Path, verify: bool = False) -> Analysis:
         changed = set(added) | dependent_sources(overlay, deleted)
         config = any(Path(name).name in CONFIG_NAMES for name in changed)
         scope = Scope(changed, deleted, config)
-        return _analyze_tree(overlay, scope, config or not changed, verify)
+        return _with_dependency_note(
+            _analyze_tree(overlay, scope, config or not changed, verify), root, verify
+        )
     finally:
         shutil.rmtree(overlay, ignore_errors=True)
 
@@ -1658,7 +1811,7 @@ def _base_analysis(root: Path, base: str, verify: bool = False) -> Analysis:
     deleted = _removed_paths(root, f"{base}...HEAD")
     if not found and not deleted:
         return Analysis(0, [], [], [], [])
-    overlay = _ref_overlay(root, "HEAD")
+    overlay = _ref_overlay(root, "HEAD", deps=not verify)
     if overlay is None:
         return Analysis(2, [], [], [], ["git no pudo materializar HEAD"])
     try:
@@ -1676,7 +1829,9 @@ def _base_analysis(root: Path, base: str, verify: bool = False) -> Analysis:
         changed = set(found) | dependent_sources(overlay, deleted)
         config = any(Path(item).name in CONFIG_NAMES for item in changed)
         scope = Scope(changed, deleted, config)
-        return _analyze_tree(overlay, scope, config or not changed, verify)
+        return _with_dependency_note(
+            _analyze_tree(overlay, scope, config or not changed, verify), root, verify
+        )
     finally:
         shutil.rmtree(overlay, ignore_errors=True)
 

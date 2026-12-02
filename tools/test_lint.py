@@ -2814,12 +2814,24 @@ def test_zero_npm_sin_reporte() -> None:
         "un texto con Tests: paso como test",
     )
     check(
+        bool(portable_quality._zero_tests("npm test", "Tests: 1 passed\nTime: 1s", 0)),
+        "Tests: con Time paso como test",
+    )
+    check(
         not portable_quality._zero_tests(
             "npm test",
             "Test Suites: 1 passed, 1 total\nTests: 3 passed, 3 total\nTime: 1s",
             0,
         ),
         "un runner real no deberia bloquear",
+    )
+    check(
+        not portable_quality._zero_tests(
+            "npm test",
+            "TAP version 13\n1..1\nok 1 - suma\n# tests 1\n# pass 1",
+            0,
+        ),
+        "TAP real rechazado",
     )
 
 
@@ -2991,6 +3003,20 @@ def test_ts_rutinas() -> None:
             f"const genericArrow = <T,>(x: T): T => {{\n{body}\n  return x;\n}};\n",
             encoding="utf-8",
         )
+        (root / "NestedGeneric.tsx").write_text(
+            f"export function nested<T extends Record<string, number>>(x: T): T {{\n"
+            f"{body}\n  return x;\n}}\n",
+            encoding="utf-8",
+        )
+        (root / "Overload.tsx").write_text(
+            f"export function over(x: string): void;\nexport function over(x: any) {{\n"
+            f"{body}\n}}\n",
+            encoding="utf-8",
+        )
+        (root / "Multiline.tsx").write_text(
+            f"export function multi(\n  x: number,\n): number {{\n{body}\n  return x;\n}}\n",
+            encoding="utf-8",
+        )
         project = lint.Project(
             "node",
             root,
@@ -3006,6 +3032,9 @@ def test_ts_rutinas() -> None:
                 str(root / "IfOnly.tsx"),
                 str(root / "GenericFunction.tsx"),
                 str(root / "GenericArrow.tsx"),
+                str(root / "NestedGeneric.tsx"),
+                str(root / "Overload.tsx"),
+                str(root / "Multiline.tsx"),
             ],
         )
         found = portable_quality.routine_violations(project, root, "typescript")
@@ -3028,6 +3057,9 @@ def test_ts_rutinas() -> None:
         "ObjectReturn.tsx",
         "GenericFunction.tsx",
         "GenericArrow.tsx",
+        "NestedGeneric.tsx",
+        "Overload.tsx",
+        "Multiline.tsx",
     ):
         check(
             any(violation.rule == "rutina-larga" and violation.path == name for violation in found),
@@ -3259,7 +3291,27 @@ def test_java_record_copia_defensiva() -> None:
         "arraylist": (
             "import java.util.*;\nrecord Cart(List<String> items) {\n"
             "  Cart { this.items = new ArrayList<>(items); }\n}\n",
+            1,
+        ),
+        "compacto": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { items = List.copyOf(items); }\n}\n",
             0,
+        ),
+        "canonico": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart(List<String> items) { this.items = List.copyOf(items); }\n}\n",
+            0,
+        ),
+        "condicional": (
+            "import java.util.*;\nrecord Cart(List<String> items) {\n"
+            "  Cart { if (items == null) { this.items = List.of(); } "
+            "else { this.items = items; } }\n}\n",
+            1,
+        ),
+        "calificado": (
+            "import java.util.*;\nrecord Cart(java.util.List<String> items) {\n}\n",
+            1,
         ),
     }
     for label, (text, esperados) in casos.items():
@@ -3308,7 +3360,7 @@ def test_cli_verify_xfail_bloquea() -> None:
         (repo / "tests").mkdir()
         (repo / "tests" / "test_app.py").write_text(
             '"""T."""\n\nimport pytest\n\nfrom app import value\n\n\n'
-            '@pytest.mark.xfail(reason="bug conocido")\n'
+            '@pytest.mark.xfail(reason="1 passed")\n'
             'def test_value() -> None:\n    """V."""\n    assert value() == 1\n',
             encoding="utf-8",
         )
@@ -3329,6 +3381,27 @@ def test_cli_verify_xfail_bloquea() -> None:
         any(violation["rule"] == "sin-tests-ejecutados" for violation in payload["violations"]),
         str(payload["violations"]),
     )
+
+
+def test_head_overlay_sin_dependencias_locales() -> None:
+    """La verificacion no lee node_modules/vendor de la copia local."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / ".gitignore").write_text("vendor/\n", encoding="utf-8")
+        (repo / "vendor").mkdir()
+        (repo / "vendor" / "dep.py").write_text("y = 1\n", encoding="utf-8")
+        _commit_all(repo, "base")
+        for deps, esperado in ((True, True), (False, False)):
+            overlay = portable_quality.materialize_head(repo, deps=deps)
+            if overlay is None:
+                check(False, "no materializo HEAD")
+                continue
+            try:
+                check((overlay / "vendor").exists() is esperado, f"deps={deps}")
+            finally:
+                shutil.rmtree(overlay, ignore_errors=True)
 
 
 if __name__ == "__main__":

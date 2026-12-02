@@ -612,10 +612,10 @@ def _value_class(source: SourceFile) -> list[quality.Violation]:
 
 JAVA_SAFE_COPY = re.compile(
     r"\b(?:List|Set|Map)\.copyOf\s*\(|"
-    r"new\s+(?:ArrayList|HashSet|LinkedHashSet|TreeSet|HashMap|LinkedHashMap|TreeMap)"
-    r"\s*(?:<[^>]*>)?\s*\(|\.toList\s*\(\s*\)"
+    r"\bImmutable(?:List|Set|Map)\s*\.\s*copyOf\s*\(|"
+    r"\.toList\s*\(\s*\)"
 )
-JAVA_COLLECTION_COMPONENT = re.compile(r"^(?:List|Set|Map|Collection)<")
+JAVA_COLLECTION_COMPONENT = re.compile(r"^(?:[a-z][\w.]*\.)?(?:List|Set|Map|Collection)<")
 
 
 def _split_components(raw: str) -> list[tuple[str, str]]:
@@ -665,8 +665,8 @@ def _record(source: SourceFile) -> list[quality.Violation]:
             continue
         body = _constructor_body(source.text, name, match.end())
         for field in collection:
-            assignment = re.search(rf"this\.{re.escape(field)}\s*=\s*([^;]+);", body)
-            if assignment and JAVA_SAFE_COPY.search(assignment.group(1)):
+            assignments = re.findall(rf"(?:this\.)?{re.escape(field)}\s*=\s*([^;]+);", body)
+            if assignments and all(JAVA_SAFE_COPY.search(item) for item in assignments):
                 continue
             message = (
                 f"`{name}.{field}` expone una coleccion compartida; "
