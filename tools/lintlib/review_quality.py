@@ -687,11 +687,36 @@ def _weak_asserts(text: str, language: str) -> list[Finding]:
                 scope,
             )
         )
+        matches = list(re.finditer(r"(\w+)\s*\.\s*findFirst\s*\(", code))
         out.extend(
             finding
-            for match in re.finditer(r"(\w+)\s*\.\s*findFirst\s*\(", code)
+            for match in matches
             if (finding := _findfirst_finding(start, code, match)) is not None
         )
+        if (
+            not matches
+            and ".findFirst(" in code
+            and not re.search(r"\b(?:size|hasSize|count|length|len|toHaveLength)\b", code)
+        ):
+            out.append(
+                Finding(
+                    "assert-findfirst",
+                    start + code.count("\n", 0, code.index(".findFirst(")),
+                    "findFirst puede aceptar un duplicado; afirma la cardinalidad "
+                    "de la misma coleccion en este test",
+                    (
+                        ("entrada", "una coleccion encadenada antes de findFirst"),
+                        (
+                            "condicion",
+                            "findFirst devuelve el primero aunque existan el nuevo y el legacy",
+                        ),
+                        ("actual", "el test no afirma la cardinalidad"),
+                        ("esperado", "afirmar que la coleccion tiene exactamente un elemento"),
+                        ("impacto", "un duplicado pasa el test"),
+                        ("prueba", "agrega un duplicado y afirma el tamano exacto"),
+                    ),
+                )
+            )
     return out
 
 
