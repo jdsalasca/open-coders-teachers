@@ -1606,6 +1606,7 @@ def test_strictness_java() -> None:
         "estatico-mutable",
         "cripto-debil",
         "codigo-comentado",
+        "catch-vacio",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
 
@@ -1631,7 +1632,13 @@ def insecure(url, data):
         found = _strictness(Path(tmp), "app/a.py", text, "python")
     rules = {violation.rule for violation in found}
     check(
-        {"estatico-mutable", "igualdad-identidad", "tls-inseguro", "deserializacion-insegura"}
+        {
+            "catch-vacio",
+            "estatico-mutable",
+            "igualdad-identidad",
+            "tls-inseguro",
+            "deserializacion-insegura",
+        }
         <= rules,
         f"faltan reglas: {sorted(rules)}",
     )
@@ -1680,6 +1687,45 @@ func f() {
         found = _strictness(Path(tmp), "src/main.rs", rust_text, "rust")
     rules = {violation.rule for violation in found}
     check("catch-vacio" in rules, f"rust: {sorted(rules)}")
+
+
+def test_strictness_secretos_y_sql_por_lenguaje() -> None:
+    """Secretos y SQL concatenado se detectan en los cinco lenguajes."""
+    casos = {
+        "python": (
+            "a.py",
+            'password = "supersecret123"\n'
+            'cursor.execute("SELECT * FROM t WHERE id = " + user_id)\n',
+        ),
+        "go": (
+            "a.go",
+            'package x\nfunc f() {\n  token := "abcdef123456"\n'
+            '  db.Query("SELECT * FROM t WHERE id = " + id)\n}\n',
+        ),
+        "typescript": (
+            "a.ts",
+            'const apiKey = "abcdef123456";\ndb.query("SELECT * FROM t WHERE id = " + id);\n',
+        ),
+        "rust": (
+            "a.rs",
+            'const TOKEN: &str = "abcdef123456";\n'
+            'fn f() { sqlx::query(&format!("SELECT * FROM t WHERE id = {}", id)); }\n',
+        ),
+    }
+    for language, (name, text) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / name).write_text(text, encoding="utf-8")
+            found = strictness.analyze(root, language)
+        rules = {violation.rule for violation in found}
+        check(
+            {"secreto-hardcodeado", "sql-concatenacion"} <= rules,
+            f"{language}: {sorted(rules)}",
+        )
+        check(
+            all(violation.category == "seguridad" for violation in found),
+            f"{language}: {[(v.rule, v.category) for v in found]}",
+        )
 
 
 def test_strictness_tests() -> None:

@@ -144,6 +144,15 @@ SECURITY: dict[str, tuple[tuple[re.Pattern[str], str, str], ...]] = {
             "shell-injection",
             "os.system no escapa argumentos; usa subprocess sin shell",
         ),
+        (
+            re.compile(
+                r"(?i)\b(?:execute|executemany)\s*\(\s*"
+                r"(?:f[\"'][^\"']*\b(?:select|insert|update|delete)\b[^\"']*\{|"
+                r"[\"'][^\"']*\b(?:select|insert|update|delete)\b[^\"']*[\"']\s*\+)"
+            ),
+            "sql-concatenacion",
+            "la consulta se arma por concatenacion o interpolacion; parametriza",
+        ),
     ),
     "typescript": (
         (
@@ -155,6 +164,15 @@ SECURITY: dict[str, tuple[tuple[re.Pattern[str], str, str], ...]] = {
             re.compile(r"rejectUnauthorized\s*:\s*false"),
             "tls-inseguro",
             "rejectUnauthorized=false desactiva la validacion TLS",
+        ),
+        (
+            re.compile(
+                r"(?i)\b(?:query|execute)\s*\(\s*"
+                r"(?:`[^`]*\b(?:select|insert|update|delete)\b[^`]*\$\{|"
+                r"[\"'][^\"']*\b(?:select|insert|update|delete)\b[^\"']*[\"']\s*\+)"
+            ),
+            "sql-concatenacion",
+            "la consulta se arma por concatenacion o interpolacion; parametriza",
         ),
     ),
     "go": (
@@ -168,6 +186,15 @@ SECURITY: dict[str, tuple[tuple[re.Pattern[str], str, str], ...]] = {
             "tls-inseguro",
             "InsecureSkipVerify desactiva la validacion TLS",
         ),
+        (
+            re.compile(
+                r"(?i)\b(?:Query|QueryRow|Exec)\s*\(\s*"
+                r"(?:fmt\.Sprintf\s*\(\s*)?\"[^\"]*\b"
+                r"(?:select|insert|update|delete)\b[^\"]*\"\s*\+"
+            ),
+            "sql-concatenacion",
+            "la consulta se arma por concatenacion; parametriza",
+        ),
     ),
     "rust": (
         (
@@ -180,8 +207,57 @@ SECURITY: dict[str, tuple[tuple[re.Pattern[str], str, str], ...]] = {
             "tls-inseguro",
             "danger_accept_invalid_certs desactiva la validacion TLS",
         ),
+        (
+            re.compile(
+                r"(?i)\b(?:query|execute)\s*\(\s*&?format!\s*\(\s*"
+                r"\"[^\"]*\b(?:select|insert|update|delete)\b"
+            ),
+            "sql-concatenacion",
+            "la consulta se arma con format!; parametriza",
+        ),
+        (
+            re.compile(
+                r"Command\s*::\s*new\s*\(\s*\"(?:sh|bash)\"\s*\)"
+                r"\s*\.\s*arg\s*\(\s*\"-c\""
+            ),
+            "shell-injection",
+            "sh -c con datos de entrada permite inyeccion",
+        ),
     ),
 }
+
+
+SECRET_PATTERNS = {
+    "python": re.compile(
+        r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b"
+        r"\s*[:=]\s*[\"']([^\"'\n]{6,})[\"']"
+    ),
+    "go": re.compile(
+        r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b"
+        r"\s*:?=\s*[\"`]([^\"`\n]{6,})[\"`]"
+    ),
+    "typescript": re.compile(
+        r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b"
+        r"\s*[:=]\s*[\"']([^\"'\n]{6,})[\"']"
+    ),
+    "rust": re.compile(
+        r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\b"
+        r"(?:\s*:\s*[^=]+)?\s*=\s*\"([^\"\n]{6,})\""
+    ),
+}
+SECRET_MARKS = (
+    "${",
+    "#{",
+    "example",
+    "dummy",
+    "fake",
+    "placeholder",
+    "test",
+    "changeme",
+    "redacted",
+    "your-",
+    "xxxx",
+)
 
 
 def _line(text: str, position: int) -> int:
@@ -505,8 +581,9 @@ def _security_violation(
 
 
 def security_violations(files: list[SourceFile], language: str) -> list[quality.Violation]:
-    """Reporta patrones de seguridad inseguros."""
+    """Reporta patrones de seguridad inseguros y secretos literales."""
     out: list[quality.Violation] = []
+    secret = SECRET_PATTERNS.get(language)
     for source in files:
         for pattern, rule, message in SECURITY.get(language, ()):
             match = pattern.search(source.text)
@@ -514,6 +591,19 @@ def security_violations(files: list[SourceFile], language: str) -> list[quality.
                 continue
             out.append(
                 _security_violation(source, _line(source.text, match.start()), rule, message)
+            )
+        if secret is None:
+            continue
+        for match in secret.finditer(source.text):
+            if any(mark in match.group(1).lower() for mark in SECRET_MARKS):
+                continue
+            out.append(
+                _security_violation(
+                    source,
+                    _line(source.text, match.start()),
+                    "secreto-hardcodeado",
+                    "secreto literal en el codigo; va en configuracion o secreto del scope",
+                )
             )
     return out
 
@@ -525,8 +615,7 @@ def analyze(root: Path, language: str) -> list[quality.Violation]:
         return []
     main = [source for source in files if not source.is_test]
     out: list[quality.Violation] = []
-    if language in {"typescript", "go", "rust"}:
-        out.extend(empty_catch_violations(main, language))
+    out.extend(empty_catch_violations(main, language))
     if language == "python":
         out.extend(identity_violations(main, language))
     out.extend(static_state_violations(main, language))
