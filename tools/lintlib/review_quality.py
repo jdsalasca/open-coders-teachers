@@ -955,15 +955,21 @@ def _weak_asserts(text: str, language: str) -> list[Finding]:
     out: list[Finding] = []
     for start, scope in _test_scopes(text, language):
         code = _code(scope, language)
-        out.extend(
-            _substring_finding(start, scope, match)
-            for match in re.finditer(
-                r"assert[^\n]*[\"']\d+[\"'][^\n]*\bin\b|"
-                r"assertIn\s*\(\s*[\"']\d+[\"']|"
-                r"contains\s*\(\s*[\"']\d+[\"']\s*\)|"
-                r"toContain\s*\(\s*[\"']\d+[\"']\s*\)",
-                scope,
+        patterns = (
+            r"assert[^\n]*[\"']\d+[\"'][^\n]*\bin\b|"
+            r"assertIn\s*\(\s*[\"']\d+[\"']|"
+            r"contains\s*\(\s*[\"']\d+[\"']\s*\)|"
+            r"toContain\s*\(\s*[\"']\d+[\"']\s*\)"
+        )
+        if language == "go":
+            patterns += (
+                r"|(?:assert|require)\.Contains\s*\([^)]*[\"']\d+[\"']"
+                r"|strings\.Contains\s*\([^)]*[\"']\d+[\"']"
             )
+        if language == "rust":
+            patterns += r"|\.contains\s*\(\s*[\"']\d+[\"']\s*\)"
+        out.extend(
+            _substring_finding(start, scope, match) for match in re.finditer(patterns, scope)
         )
         matches = list(re.finditer(r"(\w+)\s*\.\s*findFirst\s*\(", code))
         out.extend(
@@ -1086,7 +1092,7 @@ def _production_findings(text: str, language: str) -> list[Finding]:
 
 def _test_findings(text: str, language: str) -> list[Finding]:
     """Reglas de tests de un archivo."""
-    if language not in {"python", "typescript", "java"}:
+    if language not in {"python", "typescript", "java", "go", "rust"}:
         return []
     return _weak_asserts(text, language)
 

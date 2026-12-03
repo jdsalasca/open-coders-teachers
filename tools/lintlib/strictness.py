@@ -494,6 +494,16 @@ def test_violations(files: list[SourceFile], language: str) -> list[quality.Viol
     return out
 
 
+def _security_violation(
+    source: SourceFile, line: int, rule: str, message: str
+) -> quality.Violation:
+    """Violacion de seguridad, agrupada como tal en el reporte."""
+    base = _violation(source, line, rule, message)
+    return quality.Violation(
+        base.path, base.line, base.column, "seguridad", base.rule, base.message, base.tool, False
+    )
+
+
 def security_violations(files: list[SourceFile], language: str) -> list[quality.Violation]:
     """Reporta patrones de seguridad inseguros."""
     out: list[quality.Violation] = []
@@ -502,7 +512,9 @@ def security_violations(files: list[SourceFile], language: str) -> list[quality.
             match = pattern.search(source.text)
             if match is None:
                 continue
-            out.append(_violation(source, _line(source.text, match.start()), rule, message))
+            out.append(
+                _security_violation(source, _line(source.text, match.start()), rule, message)
+            )
     return out
 
 
@@ -520,7 +532,7 @@ def analyze(root: Path, language: str) -> list[quality.Violation]:
     out.extend(static_state_violations(main, language))
     if language != "python":
         out.extend(commented_code_violations(main, language))
-    if language in {"java", "typescript", "rust"}:
+    if language in {"java", "python", "typescript", "go", "rust"}:
         out.extend(security_violations(main, language))
     out.extend(test_violations(files, language))
     if language == "java":

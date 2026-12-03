@@ -1622,12 +1622,17 @@ def run():
 
 def same(a):
     return a is 5
+
+def insecure(url, data):
+    requests.get(url, verify=False)
+    return pickle.loads(data)
 """
     with tempfile.TemporaryDirectory() as tmp:
         found = _strictness(Path(tmp), "app/a.py", text, "python")
     rules = {violation.rule for violation in found}
     check(
-        {"estatico-mutable", "igualdad-identidad"} <= rules,
+        {"estatico-mutable", "igualdad-identidad", "tls-inseguro", "deserializacion-insegura"}
+        <= rules,
         f"faltan reglas: {sorted(rules)}",
     )
 
@@ -1655,12 +1660,16 @@ def test_strictness_go_rust() -> None:
 var cache = map[string]int{}
 func f() {
   if err != nil { }
+  _ = tls.Config{InsecureSkipVerify: true}
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
         found = _strictness(Path(tmp), "main.go", go_text, "go")
     rules = {violation.rule for violation in found}
-    check({"catch-vacio", "estatico-mutable"} <= rules, f"go: {sorted(rules)}")
+    check(
+        {"catch-vacio", "estatico-mutable", "tls-inseguro"} <= rules,
+        f"go: {sorted(rules)}",
+    )
     rust_text = """fn f(r: Result<(), ()>) {
     match r {
         Err(_) => {}
@@ -3809,7 +3818,19 @@ def test_review_asserts_debiles() -> None:
         (root / "a.test.ts").write_text(
             'it("a", () => { const x = items.findFirst(); });\n', encoding="utf-8"
         )
-        found = review_quality.analyze(root, "python") + review_quality.analyze(root, "typescript")
+        (root / "a_test.go").write_text(
+            'package x\nfunc TestA(t *testing.T) { assert.Contains(t, msg, "25") }\n',
+            encoding="utf-8",
+        )
+        (root / "a.rs").write_text(
+            '#[test]\nfn a() { assert!(msg.contains("25")); }\n', encoding="utf-8"
+        )
+        found = (
+            review_quality.analyze(root, "python")
+            + review_quality.analyze(root, "typescript")
+            + review_quality.analyze(root, "go")
+            + review_quality.analyze(root, "rust")
+        )
     reglas = {v.rule for v in found}
     check("assert-subcadena" in reglas, str(reglas))
     check("assert-findfirst" in reglas, str(reglas))
@@ -4318,7 +4339,9 @@ def test_finish_validate_solo_bloqueante() -> None:
         "a.py", 1, 1, "deuda", "max-file-lines", "archivo largo", "size", False
     )
     bug = quality.Violation("a.py", 3, 1, "calidad", "exito-falso", "fallo", "review", False)
-    args = argparse.Namespace(ignore=[], json=False, hook=False)
+    args = argparse.Namespace(
+        ignore=[], json=False, hook=False, base=None, changed=None, staged=False
+    )
     with contextlib.redirect_stdout(io.StringIO()):
         debt_code = lint.finish_validate(args, 0, [debt])
         bug_code = lint.finish_validate(args, 0, [bug])
@@ -4332,7 +4355,9 @@ def test_herramienta_fallida_es_incompleta() -> None:
         "Rust-teacher", 1, 1, "calidad", "cargo", "fallo sin salida", "cargo", False
     )
     check(portable_quality._tool_failed([cargo]), "no detecto la herramienta caida")
-    args = argparse.Namespace(ignore=[], json=False, hook=False)
+    args = argparse.Namespace(
+        ignore=[], json=False, hook=False, base=None, changed=None, staged=False
+    )
     with contextlib.redirect_stdout(io.StringIO()):
         code = lint.finish_validate(args, 0, [cargo])
     check(code == 2, f"una herramienta caida debe ser incompleta: {code}")
@@ -4426,6 +4451,33 @@ def test_cli_base_rev_analiza_commit() -> None:
         any(v["rule"] == "exito-falso" for v in payload["violations"]),
         str([v["rule"] for v in payload["violations"]]),
     )
+
+
+def test_repo_validate_ignora_linea_vieja() -> None:
+    """El --validate del repo degrada lo que el cambio no toco."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        path = repo / "a.py"
+        path.write_text("uno\ndos\ntres\n", encoding="utf-8")
+        _init_repo(repo)
+        _commit_all(repo, "chore(test): base del proyecto")
+        path.write_text("uno\ndos cambiado\ntres\n", encoding="utf-8")
+        _commit_all(repo, "fix(test): cambio de linea")
+        old = quality.Violation("a.py", 10, 1, "calidad", "exito-falso", "fallo", "review", False)
+        new = quality.Violation("a.py", 2, 1, "calidad", "exito-falso", "fallo", "review", False)
+        args = argparse.Namespace(
+            base="HEAD~1",
+            changed=None,
+            staged=False,
+            ignore=[],
+            json=True,
+            hook=False,
+        )
+        with lint.at_root(repo), contextlib.redirect_stdout(io.StringIO()):
+            old_code = lint.finish_validate(args, 0, [old])
+            new_code = lint.finish_validate(args, 0, [new])
+    check(old_code == 0, f"la linea vieja no debe bloquear: {old_code}")
+    check(new_code == 1, f"la linea nueva debe bloquear: {new_code}")
 
 
 def test_diff_lines_con_espacios() -> None:

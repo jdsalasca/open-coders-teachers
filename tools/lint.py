@@ -909,6 +909,10 @@ def finish_validate(  # noqa: C901 - tres veredictos y sus excepciones
 ) -> int:
     """Cierra el modo --validate con un veredicto unico en texto o JSON."""
     violations = dedupe(violations)
+    base = base_ref(args)
+    lines = portable_quality._diff_lines(ROOT, staged=bool(args.staged), base=base)
+    if lines:
+        violations = portable_quality._downgrade_preexisting(violations, lines)
     ignored_rules, reasons = _ignore_specs(args.ignore)
     ignored = [violation for violation in violations if violation.rule in ignored_rules]
     if ignored:

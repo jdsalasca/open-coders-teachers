@@ -135,7 +135,7 @@ del caso concreto.
 | `exito-falso` | Sí | Sigue las salidas alcanzables de cada rama: un `raise` condicional no corta el camino que llega al éxito. |
 | `escritura-sin-outbox` | Sí | El outbox contiene el mismo evento en todos los caminos que publican; si solo aparece en una rama, es una pregunta de revisión. |
 | `assert-findfirst` | Sí | La cardinalidad se afirma en el mismo test y sobre la misma colección; una lista exacta también cubre. |
-| `assert-subcadena` | Sí | Los límites numéricos se comparan exactos, no como subcadena. |
+| `assert-subcadena` | Sí | Los límites numéricos se comparan exactos, no como subcadena. Cubre Python, Java, TypeScript, Go y Rust. |
 | `comparacion-null` / `null-estatico` | Sí | En Java se usa `isNull(x)`/`nonNull(x)`; si el import estático ya existe, `Objects.isNull(x)` también se corrige. |
 | `serializacion-variable` | No | Serializar y volver a parsear el mismo valor agrega una copia evitable. |
 | `fuente-ambigua` | No, solo `--review` | Dos fuentes de site sin una resolución efectiva. |
