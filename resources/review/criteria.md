@@ -140,6 +140,7 @@ del caso concreto.
 | `serializacion-variable` | No | Serializar y volver a parsear el mismo valor agrega una copia evitable. |
 | `fuente-ambigua` | No, solo `--review` | Dos fuentes de site sin una resolución efectiva. |
 | `cache-sin-orden` | No, solo `--review` | Una respuesta async escribe estado sin guarda de versión. |
+| `idempotencia-sin-clave` | No, solo `--review` | Un handler de escritura no lee `Idempotency-Key` ni reutiliza la respuesta. |
 
 Una señal sin caso reproducible se emite como **sugerencia** y no cambia el
 veredicto. Un defecto probado se emite como **bloqueante** y trae entrada,

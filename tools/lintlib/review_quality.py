@@ -50,6 +50,17 @@ PUBLISH = re.compile(
     r"\.\s*(?:publish|emit|produce|dispatch)\s*\(\s*([^()]*)\)",
     re.IGNORECASE,
 )
+IDEMPOTENCY = re.compile(r"(?i)idempoten")
+ENDPOINTS = {
+    "java": re.compile(r"@(?:Post|Put|Patch)Mapping\b"),
+    "typescript": re.compile(r"\b(?:router|app)\.(?:post|put|patch)\s*\("),
+    "python": re.compile(r"@(?:app|router)\.(?:post|put|patch)\b"),
+    "go": re.compile(
+        r"http\.Method(?:Post|Put|Patch)|"
+        r"r\.Method\s*==\s*http\.Method(?:Post|Put|Patch)"
+    ),
+}
+GO_SUCCESS = re.compile(r"http\.Status(?:Created|OK|NoContent)|WriteHeader\s*\(\s*http\.Status")
 OUTBOX_CALL = re.compile(
     r"(?i)\b(?P<name>\w*(?:outbox|eventstore|saveevent)\w*)\b"
     r"(?:\s*\.\s*\w+)?\s*\((?P<args>[^()]*)\)"
@@ -1076,9 +1087,81 @@ def _ambiguous_site(text: str, language: str) -> list[Finding]:
     ]
 
 
+def _idempotency_findings(text: str, language: str) -> list[Finding]:
+    """Sugiere clave idempotente en handlers de escritura, solo con --review."""
+    endpoint = ENDPOINTS.get(language)
+    if endpoint is None or IDEMPOTENCY.search(text) or not endpoint.search(text):
+        return []
+    success = GO_SUCCESS if language == "go" else SUCCESS
+    if language == "typescript":
+        for route in endpoint.finditer(text):
+            brace = text.find("{", route.end())
+            if brace < 0:
+                continue
+            body, _ = _block_span(text, brace)
+            code = _code(body, language)
+            write = WRITE.search(code)
+            if write is None or not success.search(code):
+                continue
+            return [
+                Finding(
+                    "idempotencia-sin-clave",
+                    _line(text, brace + 1 + write.start()),
+                    "handler de escritura sin clave idempotente; un reintento "
+                    "puede duplicar el efecto",
+                    (
+                        ("senal", "endpoint de escritura que guarda y responde 2xx"),
+                        ("actual", "no lee Idempotency-Key ni reutiliza la respuesta"),
+                        (
+                            "esperado",
+                            "misma clave y misma intencion: replay; "
+                            "misma clave y otra intencion: 409",
+                        ),
+                        (
+                            "prueba",
+                            "repite la clave y afirma un solo efecto; "
+                            "cambia la intencion y afirma 409",
+                        ),
+                    ),
+                    blocking=False,
+                )
+            ]
+        return []
+    for start, body, offset in _bodies(text, language):
+        code = _code(body, language)
+        write = WRITE.search(code)
+        if write is None or not success.search(code):
+            continue
+        return [
+            Finding(
+                "idempotencia-sin-clave",
+                _position_line(text, (start, body, offset), write.start()),
+                "handler de escritura sin clave idempotente; un reintento puede duplicar el efecto",
+                (
+                    ("senal", "endpoint de escritura que guarda y responde 2xx"),
+                    ("actual", "no lee Idempotency-Key ni reutiliza la respuesta"),
+                    (
+                        "esperado",
+                        "misma clave y misma intencion: replay; misma clave y otra intencion: 409",
+                    ),
+                    (
+                        "prueba",
+                        "repite la clave y afirma un solo efecto; cambia la intencion y afirma 409",
+                    ),
+                ),
+                blocking=False,
+            )
+        ]
+    return []
+
+
 def _deep_findings(text: str, language: str) -> list[Finding]:
     """Heuristicas de estado y fuentes, solo con --review."""
-    return _cache_order(text, language) + _ambiguous_site(text, language)
+    return [
+        *_cache_order(text, language),
+        *_ambiguous_site(text, language),
+        *_idempotency_findings(text, language),
+    ]
 
 
 def _production_findings(text: str, language: str) -> list[Finding]:

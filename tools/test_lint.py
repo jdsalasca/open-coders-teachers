@@ -4283,6 +4283,75 @@ def test_repo_index_lee_defecto_staged() -> None:
     )
 
 
+def test_review_idempotencia_sugerencia() -> None:
+    """Un handler de escritura sin clave idempotente es sugerencia."""
+    casos = {
+        "java": (
+            "A.java",
+            'class A {\n  @PostMapping("/x")\n'
+            "  ResponseEntity<?> create() { repo.save(x); return ResponseEntity.ok(x); }\n}\n",
+            1,
+        ),
+        "java con clave": (
+            "A.java",
+            'class A {\n  @PostMapping("/x")\n'
+            '  ResponseEntity<?> create(@RequestHeader("Idempotency-Key") String key) '
+            "{ repo.save(x); return ResponseEntity.ok(x); }\n}\n",
+            0,
+        ),
+        "typescript": (
+            "a.ts",
+            'router.post("/x", async (req, res) => { repo.save(x); res.status(201).json(x); });\n',
+            1,
+        ),
+        "typescript con clave": (
+            "a.ts",
+            'router.post("/x", async (req, res) => { const key = req.header("Idempotency-Key"); '
+            "repo.save(x); res.status(201).json(x); });\n",
+            0,
+        ),
+        "python": (
+            "a.py",
+            '@app.post("/x")\ndef create():\n    repo.save(x)\n    return 201\n',
+            1,
+        ),
+        "python con clave": (
+            "a.py",
+            '@app.post("/x")\ndef create():\n    key = request.headers["Idempotency-Key"]\n'
+            "    repo.save(x)\n    return 201\n",
+            0,
+        ),
+        "go": (
+            "a.go",
+            "package x\nfunc f(w http.ResponseWriter, r *http.Request) {\n"
+            "  if r.Method == http.MethodPost { repo.Save(x); "
+            "w.WriteHeader(http.StatusCreated) }\n}\n",
+            1,
+        ),
+        "go con clave": (
+            "a.go",
+            "package x\nfunc f(w http.ResponseWriter, r *http.Request) {\n"
+            '  key := r.Header.Get("Idempotency-Key")\n'
+            "  if r.Method == http.MethodPost { repo.Save(x); "
+            "w.WriteHeader(http.StatusCreated) }\n}\n",
+            0,
+        ),
+    }
+    for name, (file_name, text, esperado) in casos.items():
+        language = "typescript" if name.startswith("typescript") else name.split()[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / file_name).write_text(text, encoding="utf-8")
+            found = [
+                v
+                for v in review_quality.analyze(root, language, deep=True)
+                if v.rule == "idempotencia-sin-clave"
+            ]
+        check(len(found) == esperado, f"{name}: {[(v.line, v.blocking) for v in found]}")
+        if found:
+            check(not found[0].blocking, f"{name}: debe ser sugerencia")
+
+
 def test_review_profundo_en_ambas_rutas() -> None:
     """--review produce el mismo hallazgo en worktree y en overlay."""
     with tempfile.TemporaryDirectory() as tmp:

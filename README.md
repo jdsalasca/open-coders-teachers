@@ -141,7 +141,9 @@ reales: existencia, tamaño, cantidad de casos y al menos una aserción. Rust
 además exige `missing_docs`.
 
 La seguridad también corre en Python y Go: `verify=False`, `pickle`, `shell=True`,
-MD5/SHA-1, `InsecureSkipVerify` y `os.system` se reportan como `seguridad`.
+MD5/SHA-1, `InsecureSkipVerify`, `os.system`, secretos literales y SQL
+concatenado se reportan como `seguridad`. Con `--review`, un handler de escritura
+sin `Idempotency-Key` se muestra como sugerencia.
 Las aserciones numéricas por subcadena se detectan en Go (`assert.Contains`) y
 Rust (`contains`), además de Python, Java y TypeScript.
 
