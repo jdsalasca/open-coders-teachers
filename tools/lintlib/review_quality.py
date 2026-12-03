@@ -424,7 +424,9 @@ def _go_single_error(text: str, offset: int) -> bool:
     if not matches:
         return False
     returns = (matches[-1].group(1) or matches[-1].group(2) or "").strip()
-    return returns == "error"
+    if "," in returns:
+        return False
+    return returns == "error" or returns.endswith(" error")
 
 
 def _go_false(text: str, _language: str) -> list[Finding]:

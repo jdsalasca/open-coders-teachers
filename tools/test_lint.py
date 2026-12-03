@@ -4255,6 +4255,29 @@ def test_solo_accion_bloqueante_frena_el_gate() -> None:
     check(portable_quality._has_blocking([bug]), "el error de negocio debe bloquear")
 
 
+def test_secreto_viejo_sigue_bloqueando() -> None:
+    """Un secreto real no se degrada por estar en una linea vieja."""
+    secret = quality.Violation(
+        "a.py", 10, 1, "seguridad", "secreto-hardcodeado", "secreto", "java", False
+    )
+    found = portable_quality._downgrade_preexisting([secret], {"a.py": {20}})
+    check(found[0].blocking, "un secreto hardcodeado debe seguir bloqueando")
+
+
+def test_finish_validate_solo_bloqueante() -> None:
+    """En el repo propio, una deuda no cambia el codigo de salida."""
+    debt = quality.Violation(
+        "a.py", 1, 1, "deuda", "max-file-lines", "archivo largo", "size", False
+    )
+    bug = quality.Violation("a.py", 3, 1, "calidad", "exito-falso", "fallo", "review", False)
+    args = argparse.Namespace(ignore=[], json=False, hook=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        debt_code = lint.finish_validate(args, 0, [debt])
+        bug_code = lint.finish_validate(args, 0, [bug])
+    check(debt_code == 0, f"la deuda no debe bloquear: {debt_code}")
+    check(bug_code == 1, f"el error de negocio debe bloquear: {bug_code}")
+
+
 def test_diff_lines_solo_lo_cambiado() -> None:
     """El diff devuelve las lineas nuevas, no el archivo completo."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -4277,6 +4300,11 @@ def test_go_exito_falso_solo_error_unico() -> None:
     casos = {
         "single error": (
             "func f() error {\n    if err := repo.Save(x); err != nil {\n"
+            "        log(err)\n    }\n    return nil\n}\n",
+            1,
+        ),
+        "named single error": (
+            "func f() (err error) {\n    if err := repo.Save(x); err != nil {\n"
             "        log(err)\n    }\n    return nil\n}\n",
             1,
         ),

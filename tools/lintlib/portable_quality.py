@@ -1927,6 +1927,15 @@ FILE_LEVEL_RULES = {
     "cargo",
 }
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+ALWAYS_BLOCKING = {
+    "secreto-hardcodeado",
+    "sql-concatenacion",
+    "go-exec-shell",
+    "shell-injection",
+    "tls-inseguro",
+    "deserializacion-insegura",
+    "cripto-debil",
+}
 
 
 def _parse_hunk_lines(output: str) -> dict[str, set[int]]:
@@ -1985,6 +1994,7 @@ def _downgrade_preexisting(
             changed is None
             or violation.line in changed
             or violation.rule in FILE_LEVEL_RULES
+            or violation.rule in ALWAYS_BLOCKING
             or not violation.blocking
         ):
             out.append(violation)

@@ -88,6 +88,7 @@ from lintlib.quality import (
     Check,
     Report,
     Violation,
+    action_of,
     dedupe,
     parse_command,
     parse_generic,
@@ -904,7 +905,7 @@ def finish_validate(args: argparse.Namespace, status: int, violations: list[Viol
     ignored = [violation for violation in violations if violation.rule in ignored_rules]
     if ignored:
         violations = [violation for violation in violations if violation.rule not in ignored_rules]
-    if violations:
+    if any(action_of(violation) == "bloqueante" for violation in violations):
         status = 1
     elif status != 2:
         status = 0
