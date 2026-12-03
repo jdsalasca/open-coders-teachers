@@ -155,8 +155,9 @@ En Java, `.teacher.json` declara la convención para todo el proyecto:
 ```
 
 Con esa configuración, una clase nueva sin imports estáticos también recibe
-`comparacion-null` bloqueante. Sin configuración, la regla solo bloquea donde el
-archivo ya usa `isNull`/`nonNull`; en el resto queda como sugerencia.
+`comparacion-null` bloqueante. Sin configuración, Teacher detecta la convención
+si al menos dos archivos del proyecto ya usan `isNull`/`nonNull`; en un proyecto
+sin esa convención queda como sugerencia.
 
 Godot separa **arranque headless** de **tests**. `--headless --quit` solo
 confirma que el proyecto carga. Para dar por ejecutados los tests, el proyecto

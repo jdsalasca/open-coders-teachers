@@ -4401,6 +4401,30 @@ def test_java_convencion_null_por_config() -> None:
     )
 
 
+def test_java_convencion_detectada_por_proyecto() -> None:
+    """Dos archivos con isNull/nonNull vuelven estricto al proyecto entero."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = root / "src" / "main" / "java" / "app"
+        folder.mkdir(parents=True)
+        for name in ("A", "C"):
+            (folder / f"{name}.java").write_text(
+                f"package app;\nimport static java.util.Objects.isNull;\n"
+                f"class {name} {{ void f(String x) {{ if (isNull(x)) {{ return; }} }} }}\n",
+                encoding="utf-8",
+            )
+        (folder / "B.java").write_text(
+            "package app;\nclass B { void f(String x) { if (x == null) { return; } } }\n",
+            encoding="utf-8",
+        )
+        found = [v for v in java_quality.analyze(root) if v.rule == "comparacion-null"]
+    target = [v for v in found if v.path.endswith("B.java")]
+    check(
+        bool(target) and all(v.blocking for v in target),
+        str([(v.path, v.blocking) for v in found]),
+    )
+
+
 def test_godot_arranque_no_es_test() -> None:
     """El arranque headless no reemplaza al runner de tests del proyecto."""
     with tempfile.TemporaryDirectory() as tmp:

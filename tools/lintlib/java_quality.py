@@ -690,14 +690,18 @@ def _routine_violations(file: JavaFile) -> list[quality.Violation]:
     return out
 
 
-def _project_strict_nulls(root: Path) -> bool:
-    """True si el proyecto declara la convencion isNull/nonNull para todo Java."""
+def _project_strict_nulls(root: Path, files: list[JavaFile]) -> bool:
+    """Convencion explicita o adoptada por al menos dos archivos del proyecto."""
     try:
         data = json.loads((root / ".teacher.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        data = {}
     java = data.get("java") if isinstance(data, dict) else None
-    return bool(isinstance(java, dict) and java.get("nullConvention"))
+    if isinstance(java, dict) and java.get("nullConvention"):
+        return True
+    convention = {"java.util.Objects.isNull", "java.util.Objects.nonNull"}
+    adopted = sum(1 for file in files if any(path in convention for path, _ in file.imports))
+    return adopted >= 2
 
 
 def _null_violations(file: JavaFile, strict_nulls: bool = False) -> list[quality.Violation]:
@@ -780,7 +784,7 @@ def analyze(root: Path) -> list[quality.Violation]:
         for java_type in file.types
         if "@Entity" in java_type.annotations
     }
-    strict_nulls = _project_strict_nulls(root)
+    strict_nulls = _project_strict_nulls(root, main_files)
     out: list[quality.Violation] = []
     for file in main_files:
         out.extend(layer_violations(file))
