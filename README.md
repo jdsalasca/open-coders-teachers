@@ -140,6 +140,11 @@ DTOs/esquemas sin tipos del dominio, JSDoc en exports de TypeScript y tests
 reales: existencia, tamaño, cantidad de casos y al menos una aserción. Rust
 además exige `missing_docs`.
 
+La seguridad también corre en Python y Go: `verify=False`, `pickle`, `shell=True`,
+MD5/SHA-1, `InsecureSkipVerify` y `os.system` se reportan como `seguridad`.
+Las aserciones numéricas por subcadena se detectan en Go (`assert.Contains`) y
+Rust (`contains`), además de Python, Java y TypeScript.
+
 En todos los lenguajes, las abstracciones (`*Port`, `*UseCase`, `*Gateway`,
 `*Repository`, `*Service`, `*Controller`, `*View`, `*ViewModel`, `*Presenter`,
 `*Handler`) deben ser **operacionales**: entre 1 y 4 métodos, con nombre de
