@@ -43,7 +43,8 @@ SOURCES = {
 WRITE = re.compile(
     r"(?:\b(?:repository|repo|dao|db|session|entityManager|tx|prisma|knex)\s*\.\s*"
     r"(?:save|saveAll|persist|insert|update|delete|add|commit|exec|execContext|query)\s*\()"
-    r"|\.\s*save(?:All)?\s*\("
+    r"|\.\s*save(?:All)?\s*\(",
+    re.IGNORECASE,
 )
 PUBLISH = re.compile(
     r"\.\s*(?:publish|emit|produce|dispatch)\s*\(\s*([^()]*)\)",
@@ -592,15 +593,35 @@ def _scan_if(stmt: ast.If, state: _EffectState, out: list[tuple[int, str]]) -> N
     state.outbox = body.outbox & other.outbox
 
 
+def _merge_paths(states: list[_EffectState]) -> _EffectState:
+    """Une caminos que continuan: escritura posible, outbox garantizado."""
+    if not states:
+        return _EffectState()
+    return _EffectState(
+        any(item.writes for item in states),
+        frozenset.intersection(*(item.outbox for item in states)),
+    )
+
+
 def _scan_try(stmt: ast.Try, state: _EffectState, out: list[tuple[int, str]]) -> None:
-    """Recorre cada rama del try: escritura posible, outbox no garantizado."""
+    """Sigue cada rama del try y el finally que siempre corre."""
     body = state.copy()
     _scan_effects(stmt.body, body, out)
+    normal = body.copy()
+    _scan_effects(stmt.orelse, normal, out)
+    paths: list[_EffectState] = []
+    if not _python_terminates(stmt.body):
+        paths.append(normal)
     for handler in stmt.handlers:
-        _scan_effects(handler.body, state.copy(), out)
-    _scan_effects(stmt.orelse, state.copy(), out)
-    _scan_effects(stmt.finalbody, state.copy(), out)
-    state.writes = state.writes or body.writes
+        branch = state.copy()
+        _scan_effects(handler.body, branch, out)
+        if not _python_terminates(handler.body):
+            paths.append(branch)
+    merged = _merge_paths(paths)
+    final = merged.copy()
+    _scan_effects(stmt.finalbody, final, out)
+    state.writes = final.writes
+    state.outbox = final.outbox
 
 
 def _scan_loop(stmt: ast.stmt, state: _EffectState, out: list[tuple[int, str]]) -> None:
@@ -809,6 +830,7 @@ def _collection_assertion(scope: str, receiver: str) -> str:
     exact = (
         rf"assertEquals\s*\(\s*(?:List|Set|Arrays)\.of\([^)]*\)\s*,\s*{name}\b",
         rf"assertEquals\s*\(\s*{name}\s*,\s*(?:List|Set|Arrays)\.of",
+        rf"assertEquals\s*\(\s*[A-Za-z_]\w*\s*,\s*{name}\s*\)",
         rf"assertIterableEquals\s*\([^)]*,\s*{name}\b",
         rf"assertThat\s*\(\s*{name}\s*\)\s*\.\s*"
         rf"(?:hasSize|containsExactly|containsExactlyInAnyOrder|hasSameSizeAs)\s*\(",

@@ -257,7 +257,17 @@ git commit -m "..."        # el hook muestra los hallazgos y deja pasar ESTE com
 El análisis estático se ejecuta igual: el skip solo omite build y tests. El
 permiso es de **un solo uso**, caduca en 10 minutos, está ligado al árbol staged
 y queda registrado en el `lint-skip.log` del directorio git efectivo. Si el
-árbol cambió o el permiso venció, corre la revisión normal. El aviso que imprime
+árbol cambió o el permiso venció, corre la revisión normal.
+
+Para el push hay dos niveles, y no son equivalentes:
+
+```bash
+TEACHER_ALLOW_PUSH=1 git push   # omite solo Teacher; prguard sigue activo
+git push --no-verify            # omite todos los pre-push, incluido prguard
+```
+
+Preferí siempre el primero. El segundo también saltea la protección que evita
+cerrar una PR o perder commits. El aviso que imprime
 el hook es no bloqueante y dice: *"Pide confirmación del skip al humano, dile lo
 que vas a permitir y el porqué antes de hacerlo."* No es una autorización
 retroactiva: si el agente lo usó sin preguntar, el commit se revisa y se corrige

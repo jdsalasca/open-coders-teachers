@@ -163,6 +163,13 @@ def _has_blocking(
     return any(quality.action_of(violation) == "bloqueante" for violation in violations)
 
 
+def _tool_failed(
+    violations: list[quality.Violation] | tuple[quality.Violation, ...],
+) -> bool:
+    """Una herramienta que no corrio deja el veredicto incompleto."""
+    return any(violation.rule in {"cargo", "herramienta"} for violation in violations)
+
+
 CONFIG_NAMES = {
     "package.json",
     "package-lock.json",
@@ -1938,16 +1945,26 @@ ALWAYS_BLOCKING = {
 }
 
 
+def _diff_path(line: str) -> str:
+    """Ruta de un encabezado +++, sin prefijo b/ ni comillas de Git."""
+    raw = line[4:].strip()
+    if raw.startswith('"') and raw.endswith('"'):
+        raw = raw[1:-1].encode("utf-8").decode("unicode_escape")
+    return raw[2:] if raw.startswith("b/") else raw
+
+
 def _parse_hunk_lines(output: str) -> dict[str, set[int]]:
     """Lineas nuevas por archivo a partir de un diff unificado."""
     out: dict[str, set[int]] = {}
     current: str | None = None
     for line in output.splitlines():
-        if line.startswith("+++ b/"):
-            current = line[6:]
-            out.setdefault(current, set())
+        if line.startswith("+++ "):
+            path = _diff_path(line)
+            current = None if path == "/dev/null" else path
+            if current is not None:
+                out.setdefault(current, set())
             continue
-        if line.startswith("+++ ") or line.startswith("--- "):
+        if line.startswith("--- "):
             current = None
             continue
         match = HUNK.match(line)
@@ -1959,14 +1976,14 @@ def _parse_hunk_lines(output: str) -> dict[str, set[int]]:
 
 
 def _diff_lines(
-    root: Path, *, staged: bool = False, base: str | None = None
+    root: Path, *, staged: bool = False, base: str | None = None, rev: str = "HEAD"
 ) -> dict[str, set[int]]:
     """Lineas nuevas por archivo: solo lo que el cambio agrega o modifica."""
     args = ["git", "diff", "--unified=0", "--no-color", "--diff-filter=ACMR"]
     if staged:
         args.append("--cached")
     elif base:
-        args.append(f"{base}...HEAD")
+        args.append(f"{base}...{rev}")
     else:
         return {}
     try:
@@ -2067,7 +2084,7 @@ def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False)
     unverified = _unverified(checks) + (verify_unverified if verify else [])
     if _has_blocking(violations):
         status = 1
-    elif unverified or status == 2:
+    elif unverified or status == 2 or _tool_failed(violations):
         status = 2
     else:
         status = 0
@@ -2145,17 +2162,24 @@ def _staged_analysis(root: Path, verify: bool = False, deep: bool = False) -> An
         shutil.rmtree(overlay, ignore_errors=True)
 
 
-def _base_analysis(root: Path, base: str, verify: bool = False, deep: bool = False) -> Analysis:
-    """Analiza HEAD (lo que va al PR), no la copia de trabajo."""
-    found = git_files("diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD", root=root)
+def _base_analysis(  # noqa: PLR0913, PLR0917
+    root: Path,
+    base: str,
+    verify: bool = False,
+    deep: bool = False,
+    rev: str = "HEAD",
+) -> Analysis:
+    """Analiza el commit que va al PR, no la copia de trabajo."""
+    compare = f"{base}...{rev}"
+    found = git_files("diff", "--name-only", "--diff-filter=ACMR", compare, root=root)
     if found is None:
         return Analysis(2, [], [], [], [f"git no pudo comparar {root} contra {base}"])
-    deleted = _removed_paths(root, f"{base}...HEAD")
+    deleted = _removed_paths(root, compare)
     if not found and not deleted:
         return Analysis(0, [], [], [], [])
-    overlay = _ref_overlay(root, "HEAD", deps=not verify)
+    overlay = _ref_overlay(root, rev, deps=not verify)
     if overlay is None:
-        return Analysis(2, [], [], [], ["git no pudo materializar HEAD"])
+        return Analysis(2, [], [], [], [f"git no pudo materializar {rev}"])
     try:
         # La existencia se comprueba en el arbol de HEAD: un archivo borrado o
         # cambiado en la copia local no altera la seleccion del commit.
@@ -2170,7 +2194,7 @@ def _base_analysis(root: Path, base: str, verify: bool = False, deep: bool = Fal
             )
         changed = set(found) | dependent_sources(overlay, deleted)
         config = any(Path(item).name in CONFIG_NAMES for item in changed)
-        lines = _diff_lines(root, base=base)
+        lines = _diff_lines(root, base=base, rev=rev)
         scope = Scope(changed, deleted, config, deep, lines)
         return _with_dependency_note(
             _analyze_tree(overlay, scope, config or not changed, verify),
@@ -2186,7 +2210,9 @@ def _run_analysis(root: Path, options: ValidateOptions) -> Analysis:
     if options.staged:
         return _staged_analysis(root, options.verify, options.deep)
     if options.base:
-        return _base_analysis(root, options.base, options.verify, options.deep)
+        return _base_analysis(
+            root, options.base, options.verify, options.deep, options.rev or "HEAD"
+        )
     projects = discover(root)
     if not projects:
         return Analysis(2, [], [], [], [f"{root}: no encontre un manifiesto de proyecto"])
@@ -2201,7 +2227,7 @@ def _run_analysis(root: Path, options: ValidateOptions) -> Analysis:
     unverified = _unverified(checks) + verify_unverified
     if _has_blocking(violations):
         status = 1
-    elif unverified or status == 2:
+    elif unverified or status == 2 or _tool_failed(violations):
         status = 2
     return Analysis(status, violations, checks, warnings, unverified)
 
@@ -2276,6 +2302,7 @@ class ValidateOptions:
     deep: bool = False
     hook: bool = False
     skip_reason: str | None = None
+    rev: str | None = None
 
 
 def _completion_command(root: Path, staged: bool) -> str:

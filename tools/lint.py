@@ -732,6 +732,11 @@ def parse_args() -> argparse.Namespace:
         help="solo archivos que difieren de RAMA, comparando contra el merge-base",
     )
     parser.add_argument(
+        "--rev",
+        metavar="COMMIT",
+        help="commit a analizar con --base (default HEAD)",
+    )
+    parser.add_argument(
         "--changed",
         metavar="BASE",
         help="alias de --base (compatibilidad)",
@@ -898,14 +903,18 @@ def _ignore_specs(specs: list[str] | None) -> tuple[set[str], list[tuple[str, st
     return rules, reasons
 
 
-def finish_validate(args: argparse.Namespace, status: int, violations: list[Violation]) -> int:
+def finish_validate(  # noqa: C901 - tres veredictos y sus excepciones
+    args: argparse.Namespace, status: int, violations: list[Violation]
+) -> int:
     """Cierra el modo --validate con un veredicto unico en texto o JSON."""
     violations = dedupe(violations)
     ignored_rules, reasons = _ignore_specs(args.ignore)
     ignored = [violation for violation in violations if violation.rule in ignored_rules]
     if ignored:
         violations = [violation for violation in violations if violation.rule not in ignored_rules]
-    if any(action_of(violation) == "bloqueante" for violation in violations):
+    if any(violation.rule in {"cargo", "herramienta"} for violation in violations):
+        status = 2
+    elif any(action_of(violation) == "bloqueante" for violation in violations):
         status = 1
     elif status != 2:
         status = 0
@@ -1115,6 +1124,7 @@ def external_mode(args: argparse.Namespace) -> int | None:
                     deep=args.review,
                     hook=args.hook,
                     skip_reason=getattr(args, "skip_reason", None),
+                    rev=args.rev,
                 ),
                 args.json,
             )
@@ -1475,6 +1485,10 @@ def validate(args: argparse.Namespace) -> str | None:
             "--base no se combina con --staged",
         ),
         (
+            args.rev is not None and (not args.project or base is None),
+            "--rev requiere --project y --base",
+        ),
+        (
             base is not None and (args.audit or args.security or args.mutation),
             "--base solo aplica al lint normal, no a --audit/--security/--mutation",
         ),
@@ -1548,6 +1562,7 @@ def run_mode(args: argparse.Namespace) -> int:
                     deep=args.review,
                     hook=args.hook,
                     skip_reason=getattr(args, "skip_reason", None),
+                    rev=args.rev,
                 ),
                 args.json,
             )

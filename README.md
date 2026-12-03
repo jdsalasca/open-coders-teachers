@@ -55,6 +55,7 @@ extensión, y ejecuta lo que corresponda:
 | `python tools/lint.py --audit` | vulnerabilidades conocidas en dependencias |
 | `python tools/lint.py --security` | secretos, patrones inseguros y dependencias |
 | `python tools/lint.py --hook --staged` | hook consultivo: informa hallazgos y permite el commit |
+| `python tools/lint.py --project <ruta> --base <rama> --rev <commit>` | audita un commit concreto, no HEAD |
 | `python tools/lint.py --skip "motivo"` | permite el commit y omite build/tests (un solo uso) |
 | `python tools/lint.py --fix --unsafe` | arreglos que pueden cambiar comportamiento |
 | `python tools/lint.py --project <ruta>` | audita un proyecto externo (manifiesto) |
@@ -236,8 +237,18 @@ El skip se liga al árbol staged, caduca en 10 minutos y el análisis estático 
 ejecuta igual. Si el árbol cambió, corre la revisión normal.
 
 El pre-push global corre Teacher contra la base de la PR y **bloquea** los
-hallazgos `bloqueante` antes de que el código salga de la máquina. Bypass
-explícito y con nombre: `TEACHER_ALLOW_PUSH=1`.
+hallazgos `bloqueante` antes de que el código salga de la máquina. Analiza el
+commit que se empuja, no siempre `HEAD`.
+
+Bypass explícito y con nombre:
+
+```bash
+TEACHER_ALLOW_PUSH=1 git push    # omite solo Teacher; prguard sigue
+git push --no-verify             # omite todos los pre-push, incluido prguard
+```
+
+El primero conserva la protección contra PR cerradas y commits perdidos. El
+segundo es el último recurso.
 
 ## Testing y TDD
 

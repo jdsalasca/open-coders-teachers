@@ -4080,11 +4080,53 @@ def test_review_outbox_por_camino() -> None:
             1,
             True,
         ),
+        "finally cubre": (
+            "python",
+            "f.py",
+            "def f():\n    repo.save(x)\n    try:\n        risky()\n"
+            "    finally:\n        outbox.save(event)\n"
+            "    publisher.publish(event)\n",
+            0,
+            True,
+        ),
+        "ambas ramas try": (
+            "python",
+            "f.py",
+            "def f():\n    repo.save(x)\n    try:\n        risky()\n"
+            "        outbox.save(event)\n    except Exception:\n"
+            "        outbox.save(event)\n    publisher.publish(event)\n",
+            0,
+            True,
+        ),
         "java condicional": (
             "java",
             "A.java",
             "class A {\n  void f(boolean flag) { repo.save(x); if (flag) { "
             "outbox.save(event); } publisher.publish(event); }\n}\n",
+            1,
+            False,
+        ),
+        "typescript condicional": (
+            "typescript",
+            "a.ts",
+            "function f(flag: boolean) {\n  repo.save(x);\n"
+            "  if (flag) { outbox.save(event); }\n  publisher.publish(event);\n}\n",
+            1,
+            False,
+        ),
+        "go condicional": (
+            "go",
+            "a.go",
+            "package x\nfunc f(flag bool) {\n  repo.Save(x)\n"
+            "  if flag { outbox.Save(event) }\n  publisher.Publish(event)\n}\n",
+            1,
+            False,
+        ),
+        "rust condicional": (
+            "rust",
+            "a.rs",
+            "fn f(flag: bool) {\n  repo.save(x);\n"
+            "  if flag { outbox.save(event); }\n  publisher.publish(event);\n}\n",
             1,
             False,
         ),
@@ -4114,6 +4156,12 @@ def test_review_findfirst_asserts() -> None:
         "lista exacta": (
             "class ATest {\n  @Test void t() { Item i = items.findFirst(); "
             "assertEquals(List.of(expected), items); }\n}\n",
+            0,
+            True,
+        ),
+        "identificador exacto": (
+            "class ATest {\n  @Test void t() { Item i = items.findFirst(); "
+            "assertEquals(expected, items); }\n}\n",
             0,
             True,
         ),
@@ -4278,6 +4326,18 @@ def test_finish_validate_solo_bloqueante() -> None:
     check(bug_code == 1, f"el error de negocio debe bloquear: {bug_code}")
 
 
+def test_herramienta_fallida_es_incompleta() -> None:
+    """Si cargo no corrio, el veredicto no puede ser aprobado."""
+    cargo = quality.Violation(
+        "Rust-teacher", 1, 1, "calidad", "cargo", "fallo sin salida", "cargo", False
+    )
+    check(portable_quality._tool_failed([cargo]), "no detecto la herramienta caida")
+    args = argparse.Namespace(ignore=[], json=False, hook=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = lint.finish_validate(args, 0, [cargo])
+    check(code == 2, f"una herramienta caida debe ser incompleta: {code}")
+
+
 def test_diff_lines_solo_lo_cambiado() -> None:
     """El diff devuelve las lineas nuevas, no el archivo completo."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -4330,6 +4390,97 @@ def test_go_exito_falso_solo_error_unico() -> None:
             (root / "a.go").write_text(text, encoding="utf-8")
             found = [v for v in review_quality.analyze(root, "go") if v.rule == "exito-falso"]
         check(len(found) == esperado, f"{name}: {[(v.line) for v in found]}")
+
+
+def test_cli_base_rev_analiza_commit() -> None:
+    """--rev analiza el commit empujado, no HEAD."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        _init_repo(repo)
+        _proyecto_python(repo)
+        _commit_all(repo, "chore(test): base del proyecto")
+        (repo / "app.py").write_text(
+            "def f():\n    try:\n        save()\n    except Exception:\n"
+            "        log(e)\n    return True\n",
+            encoding="utf-8",
+        )
+        _commit_all(repo, "feat(test): rompe el manejo del error")
+        bad = run(["git", "rev-parse", "HEAD"], cwd=repo)
+        check(bad.returncode == 0, "git rev-parse fallo")
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        _commit_all(repo, "fix(test): corrige el manejo del error")
+        proc = _cli(
+            "--project",
+            str(repo),
+            "--validate",
+            "--base",
+            "HEAD~2",
+            "--rev",
+            bad.stdout.strip(),
+            "--json",
+        )
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    check(payload["verdict"] == "bloqueado", str(payload)[:300])
+    check(
+        any(v["rule"] == "exito-falso" for v in payload["violations"]),
+        str([v["rule"] for v in payload["violations"]]),
+    )
+
+
+def test_diff_lines_con_espacios() -> None:
+    """Un archivo con espacio tambien entra en el alcance por linea."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        path = repo / "a b.py"
+        path.write_text("uno\ndos\ntres\n", encoding="utf-8")
+        _init_repo(repo)
+        _commit_all(repo, "chore(test): base del proyecto")
+        base = run(["git", "rev-parse", "HEAD"], cwd=repo)
+        check(base.returncode == 0, "git rev-parse fallo")
+        path.write_text("uno\ndos cambiado\ntres\n", encoding="utf-8")
+        _commit_all(repo, "fix(test): cambio de linea")
+        lines = portable_quality._diff_lines(repo, base=base.stdout.strip())
+    check(lines.get("a b.py") == {2}, str(lines))
+
+
+def test_review_roundtrip_cinco_lenguajes() -> None:
+    """La serializacion por variable se detecta en los cinco lenguajes."""
+    casos = {
+        "python": (
+            "f.py",
+            "def f(x):\n    data = json.dumps(x)\n    return json.loads(data)\n",
+        ),
+        "java": (
+            "A.java",
+            "class A { Object f(Object x) throws Exception { "
+            "String data = mapper.writeValueAsString(x); "
+            "return mapper.readValue(data, Object.class); } }",
+        ),
+        "typescript": (
+            "a.ts",
+            "function f(x: unknown) { const data = JSON.stringify(x); return JSON.parse(data); }",
+        ),
+        "go": (
+            "a.go",
+            "func f(x any) any { data, _ := json.Marshal(x); "
+            "var out any; json.Unmarshal(data, &out); return out }",
+        ),
+        "rust": (
+            "a.rs",
+            "fn f(x: &str) -> String { let data = serde_json::to_string(x).unwrap(); "
+            "serde_json::from_str(&data).unwrap() }",
+        ),
+    }
+    for language, (name, text) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / name).write_text(text, encoding="utf-8")
+            found = review_quality.analyze(root, language)
+        check(
+            any(v.rule == "serializacion-variable" for v in found),
+            f"{language}: {[(v.rule, v.line) for v in found]}",
+        )
 
 
 if __name__ == "__main__":
