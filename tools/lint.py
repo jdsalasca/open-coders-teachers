@@ -230,7 +230,8 @@ def _verdict_name(status: int) -> str:
 
 def print_skip_banner(reason: str, args: argparse.Namespace, status: int) -> None:
     """Separa el veredicto tecnico de la decision consultiva del hook."""
-    print("\nTeacher · commit permitido · hay un riesgo de comportamiento")
+    headline = "sin hallazgos bloqueantes" if status == 0 else "hay un riesgo de comportamiento"
+    print(f"\nTeacher · commit permitido · {headline}")
     print(f"  --skip aplicado: {reason}")
     print("  Checks omitidos: build, tests y cobertura.")
     print("  Checks ejecutados: analisis estatico del indice (detalle en el reporte).")

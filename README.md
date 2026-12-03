@@ -114,6 +114,7 @@ de urgencia y no en orden de archivo:
 | `accionable` | imports muertos, Javadoc, complejidad de método, tests faltantes | se corrigen en el PR |
 | `patron` | `MethodName`, `VisibilityModifier`, `HiddenField`, `lll`, formato | convención del repo dueño; ruido al revisar código ajeno |
 | `deuda` | `FileLength`, `ClassFanOutComplexity`, `MethodCount` | estructura previa; no la introduce el cambio |
+| `sugerencia` | señales de revisión sin caso reproducible | se muestran, pero no frenan el commit ni el push |
 
 **La regla no se oculta: todo sigue visible.** El grupo solo ordena y etiqueta,
 así que al revisar otro repo se miran primero los dos primeros y se puede auditar
