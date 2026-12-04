@@ -1040,6 +1040,33 @@ def test_jsdoc_typescript() -> None:
     check(not ok, str(ok))
 
 
+def test_tsconfig_sin_strict() -> None:
+    """Un tsconfig sin strict se reporta como sugerencia."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        config = root / "tsconfig.json"
+        config.write_text('{"compilerOptions": {"strict": false}}', encoding="utf-8")
+        found = [v for v in ts_quality.analyze(root) if v.rule == "tsconfig-strict"]
+        config.write_text('{"compilerOptions": {"strict": true}}', encoding="utf-8")
+        clean = [v for v in ts_quality.analyze(root) if v.rule == "tsconfig-strict"]
+    check(len(found) == 1 and not found[0].blocking, str(found))
+    check(not clean, str(clean))
+
+
+def test_java_tipo_raw() -> None:
+    """Un tipo crudo se reporta; el generico no."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root / "src/main/java/app/A.java"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "package app;\nclass A { List items; Map<String, String> ok; List<String> fine; }\n",
+            encoding="utf-8",
+        )
+        found = [v for v in java_quality.analyze(root) if v.rule == "tipo-raw"]
+    check(len(found) == 1 and found[0].blocking, str([(v.line, v.blocking) for v in found]))
+
+
 def test_puertos_operacionales() -> None:
     """Un puerto con un metodo que no es operacion se reporta."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -4500,6 +4527,31 @@ def test_herramienta_fallida_es_incompleta() -> None:
     with contextlib.redirect_stdout(io.StringIO()):
         code = lint.finish_validate(args, 0, [cargo])
     check(code == 2, f"una herramienta caida debe ser incompleta: {code}")
+
+
+def test_base_sin_test_cambio_estatico() -> None:
+    """Sin --verify, una fuente cambiada sin test se detecta igual."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname="x"\nversion="0.0.0"\n', encoding="utf-8"
+        )
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_other.py").write_text(
+            "def test_other() -> None:\n    assert 1 == 1\n", encoding="utf-8"
+        )
+        _init_repo(repo)
+        _commit_all(repo, "chore(test): base del proyecto")
+        (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        _commit_all(repo, "fix(test): cambia el valor")
+        proc = _cli("--project", str(repo), "--validate", "--base", "HEAD~1", "--json")
+    payload = json.loads(proc.stdout)
+    check(proc.returncode == 1, f"esperaba 1, obtuve {proc.returncode}: {proc.stdout[:300]}")
+    check(
+        any(v["rule"] == "test-sin-cambio" for v in payload["violations"]),
+        str([v["rule"] for v in payload["violations"]]),
+    )
 
 
 def test_diff_lines_solo_lo_cambiado() -> None:

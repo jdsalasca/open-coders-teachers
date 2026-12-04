@@ -42,6 +42,7 @@ from lintlib import (
     portable_quality,
     review_quality,
     test_quality,
+    ts_quality,
 )
 from lintlib.audit import (  # noqa: F401 - reexportado para tests y CLI
     AUDIT,
@@ -535,6 +536,8 @@ def engine_violations(lang: Lang, root: Path | None = None, deep: bool = False) 
         found.extend(architecture.analyze(folder, language))
         found.extend(test_quality.analyze(folder, language))
         found.extend(review_quality.analyze(folder, language, deep))
+        if language == "typescript":
+            found.extend(ts_quality.strict_config_violations(folder))
     return [replace(violation, path=f"{lang.folder}/{violation.path}") for violation in found]
 
 

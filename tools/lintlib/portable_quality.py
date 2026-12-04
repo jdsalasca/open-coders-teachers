@@ -395,6 +395,16 @@ def node_violations(project: Project, root: Path, fix: bool) -> tuple[int, list[
         )
         status = max(status, result[0])
         out.extend(result[1])
+    tsc = project.folder / "node_modules" / ".bin" / "tsc"
+    if (project.folder / "tsconfig.json").is_file() and tsc.is_file():
+        result = run_text_result(
+            Command(["tsc"], report="tsc"),
+            ["./node_modules/.bin/tsc", "--noEmit", "--pretty", "false"],
+            project,
+            root,
+        )
+        status = max(status, result[0])
+        out.extend(result[1])
     if (project.folder / "src").is_dir():
         result = run_json_result(
             Command(["depcruise"], report="depcruise-json", category="capas"),
@@ -459,6 +469,15 @@ def python_violations(
         project,
         root,
     )
+    if _has_mypy_config(project.folder):
+        result = run_text_result(
+            Command(["mypy"], report="mypy"),
+            ["mypy", "."],
+            project,
+            root,
+        )
+        status = max(status, result[0])
+        out.extend(result[1])
     extra = [
         *architecture.analyze(project.folder, "python"),
         *test_quality.analyze(project.folder, "python"),
@@ -1853,6 +1872,18 @@ def _references_module(path: Path, module: str) -> bool:
     )
 
 
+def _static_test_changes(
+    projects: list[Project], root: Path, changed: set[str]
+) -> list[quality.Violation]:
+    """TDD estatico: cada fuente cambiada debe tener un test que la ejercite."""
+    if not changed:
+        return []
+    out: list[quality.Violation] = []
+    for project in projects:
+        out.extend(_tests_touch_changes(project, root, changed))
+    return out
+
+
 def _tests_touch_changes(
     project: Project, root: Path, changed: set[str]
 ) -> list[quality.Violation]:
@@ -2064,6 +2095,7 @@ def _analyze_tree(overlay: Path, scope: Scope, full: bool, verify: bool = False)
         return Analysis(0, [], [], [], [])
     status, violations, warnings, checks = collect(scoped, overlay, False, scope.deep)
     violations.extend(refcheck.broken_references(overlay, scope.deleted))
+    violations.extend(_static_test_changes(scoped, overlay, set() if verify else scope.changed))
     violations = _relative_paths(violations, overlay)
     if scope.lines is not None:
         violations = _downgrade_preexisting(violations, scope.lines)

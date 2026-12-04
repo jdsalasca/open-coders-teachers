@@ -56,6 +56,7 @@ OPTIONAL_PRESENT = Rule("calidad", "optional-is-present")
 NULL_LAMBDA = Rule("calidad", "null-lambda")
 NULL_COMPARISON = Rule("calidad", "comparacion-null")
 NULL_STATIC = Rule("calidad", "null-estatico")
+RAW_TYPE = Rule("calidad", "tipo-raw")
 OBJECTMAPPER_MANUAL = Rule("calidad", "serializador-manual")
 DOONNEXT_SIDE_EFFECT = Rule("calidad", "doonnext-side-effect")
 CLIENT_IN_LOOP = Rule("calidad", "cliente-en-loop")
@@ -412,6 +413,10 @@ NULL_COMPARISON_RE = re.compile(
     r"|\bnull\s*\)*\s*(?:==|!=)"
 )
 NULL_STATIC_RE = re.compile(r"\bObjects\s*\.\s*(isNull|nonNull)\s*\(")
+RAW_TYPE_RE = re.compile(
+    r"\b(List|Map|Set|Collection|Optional|Iterable|Iterator|Comparator|Function|Supplier|Consumer|Predicate)"
+    r"\s+(\w+)\s*[=;,()]"
+)
 SENSITIVE_NAME_RE = re.compile(r"(?i)(token|secret|password|session|nonce)")
 DOONNEXT_RE = re.compile(
     r"\.\s*doOnNext\s*\(\s*\w+\s*->\s*[^)]*\.(?:add|set|put|remove|sort|clear)\s*\("
@@ -760,12 +765,27 @@ def _null_violations(file: JavaFile, strict_nulls: bool = False) -> list[quality
     return out
 
 
+def _raw_type_violations(file: JavaFile) -> list[quality.Violation]:
+    """Declaraciones con tipos crudos, sin genericos."""
+    code = _java_code(file.text)
+    return [
+        _path_violation(
+            file.relative,
+            _line(code, match.start()),
+            RAW_TYPE,
+            f"{match.group(1)} crudo en {match.group(2)}; declara el generico",
+        )
+        for match in RAW_TYPE_RE.finditer(code)
+    ]
+
+
 def strict_violations(file: JavaFile, strict_nulls: bool = False) -> list[quality.Violation]:
     """Reglas de exigencia que no cubre ninguna herramienta externa."""
     out: list[quality.Violation] = _annotation_violations(file)
     out.extend(_construction_violations(file))
     out.extend(_routine_violations(file))
     out.extend(_null_violations(file, strict_nulls))
+    out.extend(_raw_type_violations(file))
     out.extend(_first_hits(file, FIRST_HIT_RULES))
     out.extend(_secret_violations(file))
     out.extend(_sensitive_random_violations(file))

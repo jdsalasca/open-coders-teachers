@@ -940,6 +940,7 @@ _BLOCKING_RULES = {
     "comparacion-null",
     "null-lambda",
     "null-estatico",
+    "tipo-raw",
     "sin-tests",
     "import-roto",
     "sin-tests-ejecutados",

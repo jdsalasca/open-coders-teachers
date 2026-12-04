@@ -126,7 +126,8 @@ En texto, el resumen agrega una línea `Accion:`. En `--json`, el encabezado tra
 
 En Java externo, además de Checkstyle/PMD, el reporte exige dominio sin
 `jakarta.persistence`, Spring ni Lombok; capas que no apunten hacia
-`service → web/repo` ni `web → repo`; DTOs sin imports del dominio; clases
+`service → web/repo` ni `web → repo`; tipos crudos como `List items` sin
+genérico; DTOs sin imports del dominio; clases
 `*Controller` con `@RestController` y `*Service` con `@Service`; inyección por
 constructor; mappers en vez de construir DTOs en el servicio; y tests unitarios
 para cada servicio. Si el proyecto no es Maven, Checkstyle/PMD no corren y el
@@ -139,6 +140,12 @@ frontend; `lib` no importa páginas/componentes), dominio sin frameworks,
 DTOs/esquemas sin tipos del dominio, JSDoc en exports de TypeScript y tests
 reales: existencia, tamaño, cantidad de casos y al menos una aserción. Rust
 además exige `missing_docs`.
+
+En TypeScript, un `tsconfig.json` sin `strict` (o sus cuatro flags) se reporta
+como sugerencia, y `tsc --noEmit` corre en el gate externo cuando el proyecto
+tiene `node_modules/.bin/tsc`. En Python, `mypy` corre en el gate externo cuando
+el proyecto declara configuración. `test-sin-cambio` ahora corre también sin
+`--verify`: una fuente Python/TS cambiada necesita un test que la importe.
 
 La seguridad también corre en Python y Go: `verify=False`, `pickle`, `shell=True`,
 MD5/SHA-1, `InsecureSkipVerify`, `os.system`, secretos literales y SQL

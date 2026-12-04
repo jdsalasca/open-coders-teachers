@@ -137,6 +137,8 @@ del caso concreto.
 | `assert-findfirst` | Sí | La cardinalidad se afirma en el mismo test y sobre la misma colección; una lista exacta también cubre. |
 | `assert-subcadena` | Sí | Los límites numéricos se comparan exactos, no como subcadena. Cubre Python, Java, TypeScript, Go y Rust. |
 | `comparacion-null` / `null-estatico` | Sí | En Java se usa `isNull(x)`/`nonNull(x)`; si el import estático ya existe, `Objects.isNull(x)` también se corrige. |
+| `tipo-raw` | Sí | `List items` sin genérico; declara `List<T>`. |
+| `tsconfig-strict` | No | Un `tsconfig.json` sin `strict` apaga el tipado. |
 | `serializacion-variable` | No | Serializar y volver a parsear el mismo valor agrega una copia evitable. |
 | `fuente-ambigua` | No, solo `--review` | Dos fuentes de site sin una resolución efectiva. |
 | `cache-sin-orden` | No, solo `--review` | Una respuesta async escribe estado sin guarda de versión. |

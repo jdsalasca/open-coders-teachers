@@ -27,6 +27,39 @@ EXPORT_CONST = re.compile(
 )
 
 
+STRICT_FLAGS = (
+    "strictNullChecks",
+    "noImplicitAny",
+    "strictFunctionTypes",
+    "strictPropertyInitialization",
+)
+
+
+def strict_config_violations(root: Path) -> list[quality.Violation]:
+    """Un tsconfig sin strict apaga el tipado en silencio."""
+    path = root / "tsconfig.json"
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if re.search(r'"strict"\s*:\s*true', text):
+        return []
+    if all(re.search(rf'"{flag}"\s*:\s*true', text) for flag in STRICT_FLAGS):
+        return []
+    return [
+        quality.Violation(
+            path.relative_to(root).as_posix(),
+            1,
+            1,
+            "calidad",
+            "tsconfig-strict",
+            "activa strict o los cuatro flags de tipado en tsconfig.json",
+            "ts-quality",
+            False,
+            blocking=False,
+        )
+    ]
+
+
 def _skip(relative: str) -> bool:
     """True si la ruta es generada, test o de dependencias."""
     name = Path(relative).name
@@ -78,8 +111,8 @@ def _file_violations(path: Path, root: Path) -> list[quality.Violation]:
 
 
 def analyze(root: Path) -> list[quality.Violation]:
-    """Analiza exports TypeScript/React sin documentacion."""
-    out: list[quality.Violation] = []
+    """Analiza configuracion y exports TypeScript/React sin documentacion."""
+    out: list[quality.Violation] = strict_config_violations(root)
     for path in sorted(root.rglob("*")):
         if path.suffix not in {".ts", ".tsx"}:
             continue
