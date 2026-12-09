@@ -1003,6 +1003,23 @@ def test_architecture_rust() -> None:
     check("dominio-framework" in rules, str(rules))
 
 
+def test_rust_lifetime_no_false_assert() -> None:
+    """Una etiqueta 'queries no borra el resto del test."""
+    text = """#[test]
+fn labels() {
+    let mut count = 0;
+    'queries: for q in 0..3 {
+        for c in 0..3 {
+            count += 1;
+            if count == 2 { break 'queries; }
+        }
+    }
+    assert_eq!(count, 2);
+}
+"""
+    check(not test_quality._rust_tests_without_assert(text), "falso test-sin-assert")
+
+
 def test_calidad_de_tests() -> None:
     """Sin tests o sin aserciones no se considera limpio."""
     with tempfile.TemporaryDirectory() as tmp:

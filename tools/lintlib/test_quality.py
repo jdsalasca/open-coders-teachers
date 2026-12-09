@@ -116,6 +116,10 @@ def _code_only(text: str, language: str) -> str:
             continue
         if text[index] in {'"', "'", "`"}:
             quote = text[index]
+            if language == "rust" and quote == "'" and not _rust_char_literal(text, index):
+                out.append(quote)
+                index += 1
+                continue
             end = index + 1
             while end < size and text[end] != quote:
                 end += 2 if text[end] == "\\" else 1
@@ -125,6 +129,14 @@ def _code_only(text: str, language: str) -> str:
         out.append(text[index])
         index += 1
     return "".join(out)
+
+
+def _rust_char_literal(text: str, index: int) -> bool:
+    r"""True para 'a' o '\n'; False para vidas y etiquetas como 'queries."""
+    following = text[index + 1 : index + 2]
+    if following == "\\":
+        return True
+    return text[index + 2 : index + 3] == "'"
 
 
 def _block(text: str, open_at: int) -> str:
