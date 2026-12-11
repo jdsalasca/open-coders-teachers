@@ -101,6 +101,11 @@ GO_STRUCT = re.compile(r"(?m)^\s*type\s+\w+\s+struct\s*\{")
 GO_CONTEXT_FIELD = re.compile(r"(?m)^\s*\w+\s+context\s*\.\s*Context\b")
 JAVA_NEW_DATE = re.compile(r"new\s+Date\s*\(\s*\)")
 JAVA_FINALIZE = re.compile(r"\bvoid\s+finalize\s*\(\s*\)")
+PY_ASSERT_PAREN = re.compile(r"(?m)^\s*assert\s*\(")
+PY_GET_NONE = re.compile(r"\.\s*get\s*\(\s*[^,()]+,\s*None\s*\)")
+GO_TYPE_ASSERT = re.compile(r"\.\s*\(\s*(\*?[A-Za-z_]\w*(?:\[\])?)\s*\)")
+JAVA_EQUALS = re.compile(r"\bboolean\s+equals\s*\(")
+JAVA_HASHCODE = re.compile(r"\bint\s+hashCode\s*\(")
 PY_EXCEPT_BROAD = re.compile(r"(?m)^(\s*)except\s+(?:Exception|BaseException)\b[^\n]*:")
 PY_LOGGER_FSTRING = re.compile(
     r"\b(?:logger|logging|log|self\s*\.\s*_log)\s*\.\s*"
@@ -887,6 +892,53 @@ def _python_open_encoding(source: SourceFile) -> quality.Violation | None:
     return None
 
 
+def _top_level_comma(text: str) -> bool:
+    """True si hay una coma fuera de parentesis y corchetes."""
+    depth = 0
+    for char in text:
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            return True
+    return False
+
+
+def _python_assert_tuple(source: SourceFile) -> quality.Violation | None:
+    """Assert con una tupla: siempre es verdadero."""
+    code = _blank_strings(source.text)
+    for match in PY_ASSERT_PAREN.finditer(code):
+        open_at = match.end() - 1
+        args = _paren_args(code, open_at)
+        end = open_at + len(args) + 2
+        after = code[end:].split("\n", 1)[0].strip()
+        if after and not after.startswith("#"):
+            continue
+        if _top_level_comma(args):
+            return _violation(
+                source,
+                _line(code, match.start()),
+                "python-assert-tuple",
+                "assert con una tupla nunca falla; separa el mensaje con coma afuera",
+            )
+    return None
+
+
+def _python_get_none(source: SourceFile) -> quality.Violation | None:
+    """dict.get con None explicito: el default ya es None."""
+    code = _blank_strings(source.text)
+    match = PY_GET_NONE.search(code)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(code, match.start()),
+        "python-get-none",
+        "el default de get ya es None; quita el segundo argumento",
+    )
+
+
 def _python_handler_body(text: str, match: re.Match[str]) -> str:
     """Cuerpo de un handler de Python por indentacion."""
     indent = len(match.group(1))
@@ -948,6 +1000,8 @@ def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation
         _python_bool_compare,
         _python_len_vacio,
         _python_open_encoding,
+        _python_assert_tuple,
+        _python_get_none,
     )
     return _collect(files, checks)
 
@@ -1045,6 +1099,27 @@ def _go_open(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _go_type_assert(source: SourceFile) -> quality.Violation | None:
+    """Asercion de tipo sin la forma de dos valores: panic si no coincide."""
+    if "mocks" in Path(source.relative).parts:
+        return None
+    for match in GO_TYPE_ASSERT.finditer(source.text):
+        if match.group(1) == "type":
+            continue
+        line_start = source.text.rfind("\n", 0, match.start()) + 1
+        line_end = source.text.find("\n", match.end())
+        line = source.text[line_start : len(source.text) if line_end < 0 else line_end]
+        if ", ok" in line or ",ok" in line or ", _" in line or ",_" in line:
+            continue
+        return _violation(
+            source,
+            _line(source.text, match.start()),
+            "go-type-assert",
+            "la asercion sin 'ok' hace panic si el tipo no coincide; usa la forma de dos valores",
+        )
+    return None
+
+
 def _go_fmt_print(source: SourceFile) -> quality.Violation | None:
     """fmt.Print en un servicio: la salida va por el logger."""
     if "cmd" in Path(source.relative).parts or re.search(r"(?m)^package\s+main\b", source.text):
@@ -1109,6 +1184,7 @@ def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
         _go_errorf,
         _go_fmt_print,
         _go_context_en_struct,
+        _go_type_assert,
     )
     return _collect(files, checks)
 
@@ -1123,6 +1199,19 @@ def _java_string_equality(source: SourceFile) -> quality.Violation | None:
         _line(source.text, match.start()),
         "java-string-igualdad",
         "== compara referencias; para texto usa equals o Objects.equals",
+    )
+
+
+def _java_hashcode(source: SourceFile) -> quality.Violation | None:
+    """Equals sin hashCode rompe HashMap y HashSet."""
+    match = JAVA_EQUALS.search(source.text)
+    if not match or JAVA_HASHCODE.search(source.text):
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "java-equals-sin-hashcode",
+        "si defines equals, define hashCode o el objeto no sirve como clave",
     )
 
 
@@ -1211,7 +1300,16 @@ def java_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
                 )
             )
     out.extend(
-        _collect(files, (_java_string_equality, _java_optional, _java_new_date, _java_finalize))
+        _collect(
+            files,
+            (
+                _java_string_equality,
+                _java_optional,
+                _java_new_date,
+                _java_finalize,
+                _java_hashcode,
+            ),
+        )
     )
     return out
 

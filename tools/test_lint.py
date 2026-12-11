@@ -1771,6 +1771,18 @@ type holder struct {
 func loguea() {
   fmt.Println("x")
 }
+
+func pide() {
+  resp, err := http.Get("http://x")
+  if err != nil {
+    return
+  }
+  _ = resp
+}
+
+func castea(v any) string {
+  return v.(string)
+}
 """
     with tempfile.TemporaryDirectory() as tmp:
         found = _strictness(Path(tmp), "internal/service/start.go", text, "go")
@@ -1785,6 +1797,7 @@ func loguea() {
         "go-error-wrap",
         "go-fmt-print",
         "go-context-en-struct",
+        "go-type-assert",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     main_text = """package main
@@ -1836,6 +1849,11 @@ def avisa():
     logger.warning(f"algo paso {1}")
 
 
+def verifica(items):
+    assert (len(items), "vacio")
+    return items.get("k", None)
+
+
 def compara(flag, items):
     if flag == True:
         pass
@@ -1864,6 +1882,8 @@ def ahora():
         "python-bool-comparison",
         "python-len-vacio",
         "python-open-sin-encoding",
+        "python-assert-tuple",
+        "python-get-none",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     limpio = 'DOC = "usa verify=False solo en pruebas"\n'
@@ -1900,6 +1920,10 @@ class A {
 
   protected void finalize() {
   }
+
+  public boolean equals(Object other) {
+    return true;
+  }
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
@@ -1914,6 +1938,7 @@ class A {
         "java-optional-get",
         "java-new-date",
         "java-finalize",
+        "java-equals-sin-hashcode",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
 
@@ -1952,6 +1977,8 @@ def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
         "python-bool-comparison",
         "python-len-vacio",
         "python-open-sin-encoding",
+        "python-assert-tuple",
+        "python-get-none",
         "go-http-sin-timeout",
         "go-defer-en-loop",
         "go-log-fatal",
@@ -1961,6 +1988,7 @@ def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
         "go-error-wrap",
         "go-fmt-print",
         "go-context-en-struct",
+        "go-type-assert",
         "java-system-out",
         "java-catch-throwable",
         "java-print-stack-trace",
@@ -1969,6 +1997,7 @@ def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
         "java-optional-get",
         "java-new-date",
         "java-finalize",
+        "java-equals-sin-hashcode",
         "ts-console-produccion",
         "ts-debugger",
         "rust-dbg",
