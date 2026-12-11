@@ -1738,8 +1738,10 @@ def test_strictness_go_atrapa_http_sin_timeout_y_defer_en_loop() -> None:
     text = """package service
 
 import (
+  "context"
   "log"
   "net/http"
+  "os"
 )
 
 func Start() {
@@ -1747,13 +1749,22 @@ func Start() {
   for i := 0; i < 3; i++ {
     defer client.CloseIdleConnections()
   }
+  ctx := context.TODO()
+  _ = ctx
   log.Fatal("boom")
+  os.Exit(1)
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
         found = _strictness(Path(tmp), "internal/service/start.go", text, "go")
     rules = {violation.rule for violation in found}
-    expected = {"go-http-sin-timeout", "go-defer-en-loop", "go-log-fatal"}
+    expected = {
+        "go-http-sin-timeout",
+        "go-defer-en-loop",
+        "go-log-fatal",
+        "go-context-todo",
+        "go-os-exit",
+    }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     main_text = """package main
 
@@ -1770,8 +1781,10 @@ func main() {
 
 
 def test_strictness_python_atrapa_codigo_descuidado() -> None:
-    """Python reporta default mutable, except desnudo, finally, utcnow y HTTP sin timeout."""
-    text = """import requests
+    """Python reporta default mutable, except, finally, utcnow, HTTP, open y shell."""
+    text = """import subprocess
+
+import requests
 from datetime import datetime
 
 
@@ -1780,8 +1793,11 @@ def acumula(items=[]):
 
 
 def corre():
+    handle = open("x")
+    requests.get("https://x")
+    subprocess.run("ls", shell=True)
     try:
-        requests.get("https://x")
+        pass
     except:
         pass
     finally:
@@ -1800,6 +1816,8 @@ def ahora():
         "python-retorno-en-finally",
         "python-utcnow",
         "python-http-sin-timeout",
+        "python-open-sin-with",
+        "python-shell-true",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
 
@@ -1808,11 +1826,13 @@ def test_strictness_java_atrapa_salida_y_throwable() -> None:
     """Java reporta System.out, printStackTrace, catch Throwable y SimpleDateFormat."""
     text = """@Service
 class A {
-  void f() {
-    try {
-      System.out.println("x");
-    } catch (Throwable t) {
-      t.printStackTrace();
+  void f(String name) {
+    if (name == "x") {
+      try {
+        System.out.println("x");
+      } catch (Throwable t) {
+        t.printStackTrace();
+      }
     }
     new SimpleDateFormat("yyyy");
   }
@@ -1826,25 +1846,53 @@ class A {
         "java-catch-throwable",
         "java-print-stack-trace",
         "java-simple-date-format",
+        "java-string-igualdad",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
 
 
+def test_strictness_typescript_y_rust_atrapan_restos() -> None:
+    """TypeScript reporta console.log y debugger; Rust dbg! y todo! de produccion."""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/a.ts", 'console.log("x");\ndebugger;\n', "typescript")
+    rules = {violation.rule for violation in found}
+    check({"ts-console-produccion", "ts-debugger"} <= rules, f"ts: {sorted(rules)}")
+    rust = "fn f() {\n    dbg!(1);\n}\nfn g() {\n    todo!()\n}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/lib.rs", rust, "rust")
+    rules = {violation.rule for violation in found}
+    check({"rust-dbg", "rust-todo"} <= rules, f"rust: {sorted(rules)}")
+    tests = "#[cfg(test)]\nmod tests {\n    fn a() {\n        dbg!(1);\n    }\n}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/lib.rs", tests, "rust")
+    rules = {violation.rule for violation in found}
+    check(not {"rust-dbg", "rust-todo"} & rules, f"los tests no cuentan: {sorted(rules)}")
+
+
 def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
-    """Codigo correcto de los tres lenguajes no dispara las reglas nuevas."""
+    """Codigo correcto de los cinco lenguajes no dispara las reglas nuevas."""
     nuevos = {
         "python-default-mutable",
         "python-except-desnudo",
         "python-retorno-en-finally",
         "python-utcnow",
         "python-http-sin-timeout",
+        "python-open-sin-with",
+        "python-shell-true",
         "go-http-sin-timeout",
         "go-defer-en-loop",
         "go-log-fatal",
+        "go-context-todo",
+        "go-os-exit",
         "java-system-out",
         "java-catch-throwable",
         "java-print-stack-trace",
         "java-simple-date-format",
+        "java-string-igualdad",
+        "ts-console-produccion",
+        "ts-debugger",
+        "rust-dbg",
+        "rust-todo",
     }
     casos = {
         "python": (
@@ -1897,6 +1945,14 @@ func f() error {
   }
 }
 """,
+        ),
+        "typescript": (
+            "src/app.ts",
+            'logger.info("x");\n',
+        ),
+        "rust": (
+            "src/lib.rs",
+            "fn f() -> Result<(), String> {\n    Ok(())\n}\n",
         ),
     }
     for language, (relative, text) in casos.items():

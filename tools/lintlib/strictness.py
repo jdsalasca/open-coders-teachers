@@ -20,6 +20,7 @@ Reglas:
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from lintlib import quality
@@ -81,6 +82,15 @@ JAVA_SPRING = re.compile(
 )
 JAVA_CATCH_THROWABLE = re.compile(r"catch\s*\(\s*(?:final\s+)?Throwable\b")
 JAVA_SIMPLE_DATE = re.compile(r"new\s+SimpleDateFormat\s*\(")
+JAVA_STRING_EQUALITY = re.compile(r'(?:"[^"\n]*"\s*==|==\s*"[^"\n]*")')
+PY_OPEN_ASSIGN = re.compile(r"(?m)^\s*\w+\s*=\s*open\s*\(")
+PY_SHELL_TRUE = re.compile(r"subprocess\s*\.\s*[A-Za-z_]+\s*\([^)]*shell\s*=\s*True", re.S)
+GO_CONTEXT_TODO = re.compile(r"\bcontext\s*\.\s*TODO\s*\(\s*\)")
+GO_OS_EXIT = re.compile(r"\bos\s*\.\s*Exit\s*\(")
+TS_CONSOLE = re.compile(r"\bconsole\s*\.\s*(?:log|debug|info)\s*\(")
+TS_DEBUGGER = re.compile(r"(?m)^\s*debugger\s*;?\s*$")
+RUST_DBG = re.compile(r"\bdbg!\s*\(")
+RUST_TODO = re.compile(r"\b(?:todo|unimplemented)!\s*\(")
 TEST_PATTERNS: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "java": (
         (re.compile(r"@Disabled(?:\s*$|\s*\(\s*\))"), "@Disabled sin motivo"),
@@ -731,15 +741,11 @@ def _python_http_timeout(source: SourceFile) -> quality.Violation | None:
     return None
 
 
-def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
-    """Defaults mutables, except desnudo, salto en finally, utcnow y HTTP sin timeout."""
-    checks = (
-        _python_default_mutable,
-        _python_bare_except,
-        _python_finally,
-        _python_utcnow,
-        _python_http_timeout,
-    )
+def _collect(
+    files: list[SourceFile],
+    checks: tuple[Callable[[SourceFile], quality.Violation | None], ...],
+) -> list[quality.Violation]:
+    """Corre cada chequeo sobre cada archivo y junta las violaciones."""
     out: list[quality.Violation] = []
     for source in files:
         for check in checks:
@@ -747,6 +753,46 @@ def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation
             if violation is not None:
                 out.append(violation)
     return out
+
+
+def _python_open(source: SourceFile) -> quality.Violation | None:
+    """open() guardado en una variable: sin with no se cierra."""
+    match = PY_OPEN_ASSIGN.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "python-open-sin-with",
+        "abre el archivo con 'with' para que se cierre aunque falle",
+    )
+
+
+def _python_shell(source: SourceFile) -> quality.Violation | None:
+    """Un subprocess con shell=True interpreta la entrada como comandos."""
+    match = PY_SHELL_TRUE.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "python-shell-true",
+        "shell=True permite inyeccion de comandos; pasa la lista de argumentos",
+    )
+
+
+def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
+    """Defaults mutables, except desnudo, finally, utcnow, HTTP, open y shell."""
+    checks = (
+        _python_default_mutable,
+        _python_bare_except,
+        _python_finally,
+        _python_utcnow,
+        _python_http_timeout,
+        _python_open,
+        _python_shell,
+    )
+    return _collect(files, checks)
 
 
 def _go_http_timeout(source: SourceFile) -> quality.Violation | None:
@@ -799,20 +845,59 @@ def _go_log_fatal(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _go_context_todo(source: SourceFile) -> quality.Violation | None:
+    """context.TODO() es un marcador; en produccion va el contexto real."""
+    match = GO_CONTEXT_TODO.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "go-context-todo",
+        "context.TODO() nunca se cancela; recibe el contexto de la operacion",
+    )
+
+
+def _go_os_exit(source: SourceFile) -> quality.Violation | None:
+    """os.Exit fuera de main corta el proceso sin correr los defer."""
+    match = GO_OS_EXIT.search(source.text)
+    if not match or re.search(r"(?m)^package\s+main\b", source.text):
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "go-os-exit",
+        "os.Exit corta el proceso sin correr los defer; devuelve el error",
+    )
+
+
 def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
-    """Cliente HTTP sin timeout, defer en loop y log.Fatal fuera de main."""
-    checks = (_go_http_timeout, _go_defer, _go_log_fatal)
-    out: list[quality.Violation] = []
-    for source in files:
-        for check in checks:
-            violation = check(source)
-            if violation is not None:
-                out.append(violation)
-    return out
+    """HTTP sin timeout, defer en loop, log.Fatal, context.TODO y os.Exit."""
+    checks = (
+        _go_http_timeout,
+        _go_defer,
+        _go_log_fatal,
+        _go_context_todo,
+        _go_os_exit,
+    )
+    return _collect(files, checks)
+
+
+def _java_string_equality(source: SourceFile) -> quality.Violation | None:
+    """Comparar un String con == compara referencias, no contenido."""
+    match = JAVA_STRING_EQUALITY.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "java-string-igualdad",
+        "== compara referencias; para texto usa equals o Objects.equals",
+    )
 
 
 def java_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
-    """printStackTrace, System.out en un bean, catch Throwable y SimpleDateFormat."""
+    """printStackTrace, System.out en un bean, catch Throwable, SimpleDateFormat y == de String."""
     reglas = (
         (
             JAVA_PRINT_STACK,
@@ -847,7 +932,93 @@ def java_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
                     "System.out/err no va en un bean; usa el logger",
                 )
             )
+    out.extend(_collect(files, (_java_string_equality,)))
     return out
+
+
+def _ts_console(source: SourceFile) -> quality.Violation | None:
+    """console.log en produccion: ruido que queda en los logs."""
+    match = TS_CONSOLE.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "ts-console-produccion",
+        "console.log en produccion ensucia la salida; usa el logger",
+    )
+
+
+def _ts_debugger(source: SourceFile) -> quality.Violation | None:
+    """Un debugger deja el proceso colgado."""
+    match = TS_DEBUGGER.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "ts-debugger",
+        "el debugger corta la ejecucion; quitalo antes de mergear",
+    )
+
+
+def typescript_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
+    """console.log y debugger olvidados en produccion."""
+    return _collect(files, (_ts_console, _ts_debugger))
+
+
+def _rust_production(source: SourceFile) -> str:
+    """Texto hasta el modulo de tests: lo de adentro no es produccion."""
+    match = re.search(r"(?m)^\s*#\[cfg\(test\)\]", source.text)
+    return source.text[: match.start()] if match else source.text
+
+
+def _rust_dbg(source: SourceFile) -> quality.Violation | None:
+    """Un dbg! imprime y devuelve el valor: es un resto de depuracion."""
+    text = _rust_production(source)
+    match = RUST_DBG.search(text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(text, match.start()),
+        "rust-dbg",
+        "dbg! es un resto de depuracion; usa tracing o quitalo",
+    )
+
+
+def _rust_todo(source: SourceFile) -> quality.Violation | None:
+    """todo!/unimplemented! en produccion panic cuando se ejecuta."""
+    text = _rust_production(source)
+    match = RUST_TODO.search(text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(text, match.start()),
+        "rust-todo",
+        "todo! y unimplemented! hacen panic en produccion; devuelve un error",
+    )
+
+
+def rust_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
+    """Los dbg! y todo! olvidados en produccion."""
+    return _collect(files, (_rust_dbg, _rust_todo))
+
+
+def _language_rules(main: list[SourceFile], language: str) -> list[quality.Violation]:
+    """Reglas de higiene propias de cada lenguaje."""
+    if language == "python":
+        return identity_violations(main, language) + python_hygiene_violations(main)
+    if language == "go":
+        return go_hygiene_violations(main)
+    if language == "java":
+        return java_hygiene_violations(main)
+    if language == "typescript":
+        return typescript_hygiene_violations(main)
+    if language == "rust":
+        return rust_hygiene_violations(main)
+    return []
 
 
 def analyze(root: Path, language: str) -> list[quality.Violation]:
@@ -858,13 +1029,7 @@ def analyze(root: Path, language: str) -> list[quality.Violation]:
     main = [source for source in files if not source.is_test]
     out: list[quality.Violation] = []
     out.extend(empty_catch_violations(main, language))
-    if language == "python":
-        out.extend(identity_violations(main, language))
-        out.extend(python_hygiene_violations(main))
-    elif language == "go":
-        out.extend(go_hygiene_violations(main))
-    elif language == "java":
-        out.extend(java_hygiene_violations(main))
+    out.extend(_language_rules(main, language))
     out.extend(static_state_violations(main, language))
     if language != "python":
         out.extend(commented_code_violations(main, language))
