@@ -1759,6 +1759,10 @@ func Start() {
   }
   _ = handle
 }
+
+func wrap(err error) error {
+  return fmt.Errorf("fallo: %v", err)
+}
 """
     with tempfile.TemporaryDirectory() as tmp:
         found = _strictness(Path(tmp), "internal/service/start.go", text, "go")
@@ -1770,6 +1774,7 @@ func Start() {
         "go-context-todo",
         "go-os-exit",
         "go-open-sin-close",
+        "go-error-wrap",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     main_text = """package main
@@ -1810,6 +1815,17 @@ def corre():
         return 1
 
 
+def falla():
+    try:
+        corre()
+    except Exception:
+        return None
+
+
+def avisa():
+    logger.warning(f"algo paso {1}")
+
+
 def ahora():
     return datetime.utcnow()
 """
@@ -1825,6 +1841,8 @@ def ahora():
         "python-open-sin-with",
         "python-verify-false",
         "python-shell-true",
+        "python-except-broad",
+        "python-log-fstring",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     limpio = 'DOC = "usa verify=False solo en pruebas"\n'
@@ -1899,12 +1917,15 @@ def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
         "python-open-sin-with",
         "python-verify-false",
         "python-shell-true",
+        "python-except-broad",
+        "python-log-fstring",
         "go-http-sin-timeout",
         "go-defer-en-loop",
         "go-log-fatal",
         "go-context-todo",
         "go-os-exit",
         "go-open-sin-close",
+        "go-error-wrap",
         "java-system-out",
         "java-catch-throwable",
         "java-print-stack-trace",
@@ -1932,6 +1953,8 @@ def corre():
         requests.get("https://x", timeout=5)
     except ValueError:
         raise
+    except Exception as exc:
+        logger.error("fallo", exc_info=exc)
 
 
 def ahora():
@@ -1950,7 +1973,7 @@ import (
 func f() error {
   client := &http.Client{Timeout: time.Second}
   _ = client
-  return nil
+  return fmt.Errorf("fallo: %w", err)
 }
 """,
         ),

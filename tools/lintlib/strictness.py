@@ -90,6 +90,12 @@ PY_VERIFY_FALSE = re.compile(r"[,()]\s*verify\s*=\s*False")
 GO_OPEN = re.compile(r"\b(\w+)\s*,\s*err\s*:?=\s*os\s*\.\s*(?:Open|Create)\s*\(")
 JAVA_OPTIONAL_DECL = re.compile(r"\bOptional\s*<[^>]+>\s+(\w+)\s*[;=,)]")
 PY_SHELL_TRUE = re.compile(r"subprocess\s*\.\s*[A-Za-z_]+\s*\([^)]*shell\s*=\s*True", re.S)
+PY_EXCEPT_BROAD = re.compile(r"(?m)^(\s*)except\s+(?:Exception|BaseException)\b[^\n]*:")
+PY_LOGGER_FSTRING = re.compile(
+    r"\b(?:logger|logging|log|self\s*\.\s*_log)\s*\.\s*"
+    r"(?:debug|info|warning|warn|error|exception|critical)\s*\(\s*f[\"']"
+)
+GO_ERRORF = re.compile(r"fmt\s*\.\s*Errorf\s*\(\s*\"([^\"]*)\"\s*([^)]*)\)")
 GO_CONTEXT_TODO = re.compile(r"\bcontext\s*\.\s*TODO\s*\(\s*\)")
 GO_OS_EXIT = re.compile(r"\bos\s*\.\s*Exit\s*\(")
 TS_CONSOLE = re.compile(r"\bconsole\s*\.\s*(?:log|debug|info)\s*\(")
@@ -824,6 +830,51 @@ def _python_shell(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _python_handler_body(text: str, match: re.Match[str]) -> str:
+    """Cuerpo de un handler de Python por indentacion."""
+    indent = len(match.group(1))
+    body: list[str] = []
+    for line in text[match.end() :].splitlines()[1:]:
+        if not line.strip():
+            body.append(line)
+            continue
+        if len(line) - len(line.lstrip()) <= indent:
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def _python_broad_except(source: SourceFile) -> quality.Violation | None:
+    """Un except Exception que ni loguea ni propaga deja el error en el aire."""
+    code = _blank_strings(source.text)
+    for match in PY_EXCEPT_BROAD.finditer(code):
+        if re.search(
+            r"\b(?:raise|logging)\b|\blog(?:ger)?\b|_log\b",
+            _python_handler_body(code, match),
+        ):
+            continue
+        return _violation(
+            source,
+            _line(code, match.start()),
+            "python-except-broad",
+            "except Exception sin log ni raise: nombra la excepcion o propaga",
+        )
+    return None
+
+
+def _python_log_fstring(source: SourceFile) -> quality.Violation | None:
+    """f-string en un log: se formatea aunque el log no se emita."""
+    match = PY_LOGGER_FSTRING.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "python-log-fstring",
+        "el f-string se arma siempre; pasa %s y los argumentos al logger",
+    )
+
+
 def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
     """Defaults mutables, except desnudo, finally, utcnow, HTTP, open y shell."""
     checks = (
@@ -835,6 +886,8 @@ def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation
         _python_open,
         _python_verify,
         _python_shell,
+        _python_broad_except,
+        _python_log_fstring,
     )
     return _collect(files, checks)
 
@@ -932,6 +985,23 @@ def _go_open(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _go_errorf(source: SourceFile) -> quality.Violation | None:
+    """fmt.Errorf con el error en %v/%s: errors.Is no lo encuentra."""
+    for match in GO_ERRORF.finditer(source.text):
+        pattern, args = match.group(1), match.group(2)
+        if "%w" in pattern or not re.search(r"\berr\b", args):
+            continue
+        if "%v" not in pattern and "%s" not in pattern:
+            continue
+        return _violation(
+            source,
+            _line(source.text, match.start()),
+            "go-error-wrap",
+            "envuelve el error con %w para que errors.Is lo encuentre",
+        )
+    return None
+
+
 def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
     """HTTP sin timeout, defer en loop, log.Fatal, context.TODO y os.Exit."""
     checks = (
@@ -941,6 +1011,7 @@ def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
         _go_context_todo,
         _go_os_exit,
         _go_open,
+        _go_errorf,
     )
     return _collect(files, checks)
 
