@@ -2264,6 +2264,50 @@ def test_test_quality_assert_real() -> None:
     check(not any(violation.rule == "test-sin-assert" for violation in found), str(found))
 
 
+def test_test_quality_rust_mide_el_bloque_de_tests() -> None:
+    """En Rust se mide el bloque de tests, no el archivo con codigo inline."""
+    produccion = "\n".join(f"fn f{i}() {{}}" for i in range(400))
+    tests = "\n".join(f"    #[test]\n    fn t{i}() {{ assert!(true); }}" for i in range(5))
+    inline = (
+        f"{produccion}\n\n#[cfg(test)]\npub(crate) fn helper() {{}}\n\n"
+        f"#[cfg(test)]\nmod tests {{\n{tests}\n}}\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src" / "service.rs").write_text(inline, encoding="utf-8")
+        encontrados = test_quality.analyze(root, "rust")
+
+    check(
+        not [v for v in encontrados if v.rule == "test-largo"],
+        f"el bloque inline es corto y no deberia marcar: {encontrados}",
+    )
+
+    largo = "\n".join(f"    #[test]\n    fn t{i}() {{ assert!(true); }}" for i in range(410))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "tests").mkdir()
+        (root / "tests" / "a.rs").write_text(largo, encoding="utf-8")
+        encontrados = test_quality.analyze(root, "rust")
+
+    check(
+        any(v.rule == "test-largo" for v in encontrados),
+        f"un archivo de tests de mas de 400 lineas tiene que marcar: {encontrados}",
+    )
+
+    contenido = f"fn f() {{}}\n\n#[cfg(test)]\nmod tests {{\n{largo}\n}}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "src" / "service.rs").write_text(contenido, encoding="utf-8")
+        encontrados = test_quality.analyze(root, "rust")
+
+    check(
+        any(v.rule == "test-largo" for v in encontrados),
+        f"un bloque inline de mas de 400 lineas tiene que marcar: {encontrados}",
+    )
+
+
 def test_java_comparacion_null() -> None:
     """== null y != null se reportan; strings, comentarios y lambdas no."""
     java = """package app;

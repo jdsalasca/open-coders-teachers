@@ -37,6 +37,9 @@ ASSERTIONS = {
     "typescript": re.compile(r"expect\(|assert\(|toThrow|toBe|toEqual"),
 }
 
+RUST_INLINE_TESTS = re.compile(r"(?m)^\s*#\[cfg\(test\)\]")
+RUST_TEST_MODULE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+")
+
 
 def _skip(relative: str) -> bool:
     """True si la ruta es generada o de dependencias."""
@@ -351,6 +354,24 @@ def _call_name(node: ast.expr) -> str:
     return ""
 
 
+def _test_span(language: str, text: str) -> tuple[int, int]:
+    """Lineas que ocupa el bloque de tests, o el archivo entero.
+
+    En Rust los tests viven dentro del codigo de produccion, asi que medir el
+    archivo entero marca como "test largo" a cualquier modulo con tests
+    inline. Se mide desde el ``#[cfg(test)]`` que abre ``mod tests`` hasta el
+    final; un helper marcado con ``#[cfg(test)]`` no cuenta como bloque.
+    """
+    total = text.count("\n") + 1
+    if language != "rust":
+        return 1, total
+    for match in RUST_INLINE_TESTS.finditer(text):
+        rest = text[match.end() :].lstrip()
+        if RUST_TEST_MODULE.match(rest):
+            return text.count("\n", 0, match.start()) + 1, total
+    return 1, total
+
+
 def _file_violations(
     path: Path, root: Path, language: str, helpers: set[str] | None = None
 ) -> list[quality.Violation]:
@@ -358,9 +379,13 @@ def _file_violations(
     relative = path.relative_to(root).as_posix()
     text = path.read_text(encoding="utf-8", errors="replace")
     out: list[quality.Violation] = []
-    lines = text.count("\n") + 1
+    start, total = _test_span(language, text)
+    lines = total - start + 1
     if lines > 400:
-        out.append(_violation(relative, "test-largo", f"test de {lines} lineas; divide por caso"))
+        donde = "bloque de tests" if start > 1 else "test"
+        out.append(
+            _violation(relative, "test-largo", f"{donde} de {lines} lineas; divide por caso")
+        )
     code = _code_only(text, language)
     tests = len(TEST_PATTERNS[language].findall(code))
     if tests > 15:
