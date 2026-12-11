@@ -1763,6 +1763,14 @@ func Start() {
 func wrap(err error) error {
   return fmt.Errorf("fallo: %v", err)
 }
+
+type holder struct {
+  ctx context.Context
+}
+
+func loguea() {
+  fmt.Println("x")
+}
 """
     with tempfile.TemporaryDirectory() as tmp:
         found = _strictness(Path(tmp), "internal/service/start.go", text, "go")
@@ -1775,6 +1783,8 @@ func wrap(err error) error {
         "go-os-exit",
         "go-open-sin-close",
         "go-error-wrap",
+        "go-fmt-print",
+        "go-context-en-struct",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     main_text = """package main
@@ -1826,6 +1836,14 @@ def avisa():
     logger.warning(f"algo paso {1}")
 
 
+def compara(flag, items):
+    if flag == True:
+        pass
+    if len(items) > 0:
+        pass
+    open("x")
+
+
 def ahora():
     return datetime.utcnow()
 """
@@ -1843,6 +1861,9 @@ def ahora():
         "python-shell-true",
         "python-except-broad",
         "python-log-fstring",
+        "python-bool-comparison",
+        "python-len-vacio",
+        "python-open-sin-encoding",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     limpio = 'DOC = "usa verify=False solo en pruebas"\n'
@@ -1872,6 +1893,13 @@ class A {
   String pick(Optional<String> value) {
     return value.get();
   }
+
+  void marca() {
+    Date ahora = new Date();
+  }
+
+  protected void finalize() {
+  }
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
@@ -1884,6 +1912,8 @@ class A {
         "java-simple-date-format",
         "java-string-igualdad",
         "java-optional-get",
+        "java-new-date",
+        "java-finalize",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
 
@@ -1919,6 +1949,9 @@ def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
         "python-shell-true",
         "python-except-broad",
         "python-log-fstring",
+        "python-bool-comparison",
+        "python-len-vacio",
+        "python-open-sin-encoding",
         "go-http-sin-timeout",
         "go-defer-en-loop",
         "go-log-fatal",
@@ -1926,12 +1959,16 @@ def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
         "go-os-exit",
         "go-open-sin-close",
         "go-error-wrap",
+        "go-fmt-print",
+        "go-context-en-struct",
         "java-system-out",
         "java-catch-throwable",
         "java-print-stack-trace",
         "java-simple-date-format",
         "java-string-igualdad",
         "java-optional-get",
+        "java-new-date",
+        "java-finalize",
         "ts-console-produccion",
         "ts-debugger",
         "rust-dbg",

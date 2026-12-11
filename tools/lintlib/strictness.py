@@ -90,6 +90,17 @@ PY_VERIFY_FALSE = re.compile(r"[,()]\s*verify\s*=\s*False")
 GO_OPEN = re.compile(r"\b(\w+)\s*,\s*err\s*:?=\s*os\s*\.\s*(?:Open|Create)\s*\(")
 JAVA_OPTIONAL_DECL = re.compile(r"\bOptional\s*<[^>]+>\s+(\w+)\s*[;=,)]")
 PY_SHELL_TRUE = re.compile(r"subprocess\s*\.\s*[A-Za-z_]+\s*\([^)]*shell\s*=\s*True", re.S)
+PY_BOOL_COMPARE = re.compile(r"[=!]=\s*(?:True|False)\b")
+PY_LEN_VACIO = re.compile(
+    r"\blen\s*\([^)]*\)\s*(?:==|!=|>|<|>=|<=)\s*0\b"
+    r"|\b0\s*(?:==|!=|<|>|<=|>=)\s*len\s*\("
+)
+PY_OPEN = re.compile(r"\bopen\s*\(")
+GO_FMT_PRINT = re.compile(r"\bfmt\s*\.\s*Print(?:f|ln)?\s*\(")
+GO_STRUCT = re.compile(r"(?m)^\s*type\s+\w+\s+struct\s*\{")
+GO_CONTEXT_FIELD = re.compile(r"(?m)^\s*\w+\s+context\s*\.\s*Context\b")
+JAVA_NEW_DATE = re.compile(r"new\s+Date\s*\(\s*\)")
+JAVA_FINALIZE = re.compile(r"\bvoid\s+finalize\s*\(\s*\)")
 PY_EXCEPT_BROAD = re.compile(r"(?m)^(\s*)except\s+(?:Exception|BaseException)\b[^\n]*:")
 PY_LOGGER_FSTRING = re.compile(
     r"\b(?:logger|logging|log|self\s*\.\s*_log)\s*\.\s*"
@@ -830,6 +841,52 @@ def _python_shell(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _python_bool_compare(source: SourceFile) -> quality.Violation | None:
+    """Comparar con True o False es redundante."""
+    code = _blank_strings(source.text)
+    match = PY_BOOL_COMPARE.search(code)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(code, match.start()),
+        "python-bool-comparison",
+        "compara la verdad del valor directo; == True o == False sobran",
+    )
+
+
+def _python_len_vacio(source: SourceFile) -> quality.Violation | None:
+    """len(x) contra cero para saber si esta vacio."""
+    code = _blank_strings(source.text)
+    match = PY_LEN_VACIO.search(code)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(code, match.start()),
+        "python-len-vacio",
+        "para saber si una coleccion esta vacia, usa el valor directo",
+    )
+
+
+def _python_open_encoding(source: SourceFile) -> quality.Violation | None:
+    """open() de texto sin encoding explicito."""
+    code = _blank_strings(source.text)
+    for match in PY_OPEN.finditer(code):
+        args = _paren_args(source.text, match.end() - 1)
+        if "encoding" in args:
+            continue
+        if any(mode in args for mode in ('"rb"', "'rb'", '"wb"', "'wb'", '"ab"', "'ab'")):
+            continue
+        return _violation(
+            source,
+            _line(code, match.start()),
+            "python-open-sin-encoding",
+            "sin encoding el archivo se lee con el locale del sistema; pasa encoding=",
+        )
+    return None
+
+
 def _python_handler_body(text: str, match: re.Match[str]) -> str:
     """Cuerpo de un handler de Python por indentacion."""
     indent = len(match.group(1))
@@ -888,6 +945,9 @@ def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation
         _python_shell,
         _python_broad_except,
         _python_log_fstring,
+        _python_bool_compare,
+        _python_len_vacio,
+        _python_open_encoding,
     )
     return _collect(files, checks)
 
@@ -985,6 +1045,41 @@ def _go_open(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _go_fmt_print(source: SourceFile) -> quality.Violation | None:
+    """fmt.Print en un servicio: la salida va por el logger."""
+    if "cmd" in Path(source.relative).parts or re.search(r"(?m)^package\s+main\b", source.text):
+        return None
+    match = GO_FMT_PRINT.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "go-fmt-print",
+        "fmt.Print no es logging; usa el logger del servicio",
+    )
+
+
+def _go_context_en_struct(source: SourceFile) -> quality.Violation | None:
+    """context.Context guardado en un struct: no se puede cancelar."""
+    text = source.text
+    for block in GO_STRUCT.finditer(text):
+        open_at = text.find("{", block.start())
+        if open_at < 0:
+            continue
+        body = _block(text, open_at)
+        field = GO_CONTEXT_FIELD.search(body)
+        if field:
+            offset = open_at + 1 + field.start()
+            return _violation(
+                source,
+                _line(text, offset),
+                "go-context-en-struct",
+                "el contexto va como parametro; guardado en el struct no se cancela",
+            )
+    return None
+
+
 def _go_errorf(source: SourceFile) -> quality.Violation | None:
     """fmt.Errorf con el error en %v/%s: errors.Is no lo encuentra."""
     for match in GO_ERRORF.finditer(source.text):
@@ -1012,6 +1107,8 @@ def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
         _go_os_exit,
         _go_open,
         _go_errorf,
+        _go_fmt_print,
+        _go_context_en_struct,
     )
     return _collect(files, checks)
 
@@ -1026,6 +1123,32 @@ def _java_string_equality(source: SourceFile) -> quality.Violation | None:
         _line(source.text, match.start()),
         "java-string-igualdad",
         "== compara referencias; para texto usa equals o Objects.equals",
+    )
+
+
+def _java_new_date(source: SourceFile) -> quality.Violation | None:
+    """New Date() es mutable y sin zona horaria."""
+    match = JAVA_NEW_DATE.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "java-new-date",
+        "new Date es mutable y sin zona; usa Instant o LocalDate",
+    )
+
+
+def _java_finalize(source: SourceFile) -> quality.Violation | None:
+    """finalize() esta deprecado y no garantiza liberar recursos."""
+    match = JAVA_FINALIZE.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "java-finalize",
+        "finalize no garantiza nada; usa try-with-resources o un close explicito",
     )
 
 
@@ -1087,7 +1210,9 @@ def java_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
                     "System.out/err no va en un bean; usa el logger",
                 )
             )
-    out.extend(_collect(files, (_java_string_equality, _java_optional)))
+    out.extend(
+        _collect(files, (_java_string_equality, _java_optional, _java_new_date, _java_finalize))
+    )
     return out
 
 
