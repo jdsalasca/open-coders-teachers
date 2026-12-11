@@ -20,7 +20,9 @@ Reglas:
 from __future__ import annotations
 
 import re
+import tokenize
 from collections.abc import Callable
+from io import StringIO
 from pathlib import Path
 
 from lintlib import quality
@@ -84,6 +86,9 @@ JAVA_CATCH_THROWABLE = re.compile(r"catch\s*\(\s*(?:final\s+)?Throwable\b")
 JAVA_SIMPLE_DATE = re.compile(r"new\s+SimpleDateFormat\s*\(")
 JAVA_STRING_EQUALITY = re.compile(r'(?:"[^"\n]*"\s*==|==\s*"[^"\n]*")')
 PY_OPEN_ASSIGN = re.compile(r"(?m)^\s*\w+\s*=\s*open\s*\(")
+PY_VERIFY_FALSE = re.compile(r"[,()]\s*verify\s*=\s*False")
+GO_OPEN = re.compile(r"\b(\w+)\s*,\s*err\s*:?=\s*os\s*\.\s*(?:Open|Create)\s*\(")
+JAVA_OPTIONAL_DECL = re.compile(r"\bOptional\s*<[^>]+>\s+(\w+)\s*[;=,)]")
 PY_SHELL_TRUE = re.compile(r"subprocess\s*\.\s*[A-Za-z_]+\s*\([^)]*shell\s*=\s*True", re.S)
 GO_CONTEXT_TODO = re.compile(r"\bcontext\s*\.\s*TODO\s*\(\s*\)")
 GO_OS_EXIT = re.compile(r"\bos\s*\.\s*Exit\s*\(")
@@ -327,6 +332,30 @@ def _block(text: str, open_at: int) -> str:
             if depth == 0:
                 return text[open_at + 1 : index]
     return text[open_at + 1 :]
+
+
+def _blank_strings(text: str) -> str:
+    """Reemplaza strings y comentarios por espacios, conservando posiciones.
+
+    Asi una regla no matchea su propio patron cuando aparece en una cadena o
+    en la documentacion.
+    """
+    lines = [list(line) for line in text.splitlines(keepends=True)]
+    try:
+        for token in tokenize.generate_tokens(StringIO(text).readline):
+            if token.type not in (tokenize.STRING, tokenize.COMMENT):
+                continue
+            (start_row, start_col), (end_row, end_col) = token.start, token.end
+            for row in range(start_row, end_row + 1):
+                chars = lines[row - 1]
+                begin = start_col if row == start_row else 0
+                finish = end_col if row == end_row else len(chars)
+                for index in range(begin, min(finish, len(chars))):
+                    if chars[index] not in "\r\n":
+                        chars[index] = " "
+    except (tokenize.TokenError, IndentationError, IndexError):
+        return text
+    return "".join("".join(chars) for chars in lines)
 
 
 def _without_comments(body: str) -> str:
@@ -768,6 +797,20 @@ def _python_open(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _python_verify(source: SourceFile) -> quality.Violation | None:
+    """verify=False apaga la validacion del certificado."""
+    code = _blank_strings(source.text)
+    match = PY_VERIFY_FALSE.search(code)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(code, match.start()),
+        "python-verify-false",
+        "verify=False desactiva TLS; usa el certificado del entorno",
+    )
+
+
 def _python_shell(source: SourceFile) -> quality.Violation | None:
     """Un subprocess con shell=True interpreta la entrada como comandos."""
     match = PY_SHELL_TRUE.search(source.text)
@@ -790,6 +833,7 @@ def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation
         _python_utcnow,
         _python_http_timeout,
         _python_open,
+        _python_verify,
         _python_shell,
     )
     return _collect(files, checks)
@@ -871,6 +915,23 @@ def _go_os_exit(source: SourceFile) -> quality.Violation | None:
     )
 
 
+def _go_open(source: SourceFile) -> quality.Violation | None:
+    """Un archivo abierto con os.Open/Create que nunca se cierra."""
+    text = source.text
+    match = GO_OPEN.search(text)
+    if not match:
+        return None
+    name = match.group(1)
+    if re.search(rf"\b{re.escape(name)}\s*\.\s*Close\s*\(", text):
+        return None
+    return _violation(
+        source,
+        _line(text, match.start()),
+        "go-open-sin-close",
+        "el archivo abierto no se cierra en este archivo; agrega defer f.Close()",
+    )
+
+
 def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
     """HTTP sin timeout, defer en loop, log.Fatal, context.TODO y os.Exit."""
     checks = (
@@ -879,6 +940,7 @@ def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
         _go_log_fatal,
         _go_context_todo,
         _go_os_exit,
+        _go_open,
     )
     return _collect(files, checks)
 
@@ -894,6 +956,28 @@ def _java_string_equality(source: SourceFile) -> quality.Violation | None:
         "java-string-igualdad",
         "== compara referencias; para texto usa equals o Objects.equals",
     )
+
+
+def _java_optional(source: SourceFile) -> quality.Violation | None:
+    """Optional.get() sin ninguna comprobacion del mismo Optional."""
+    text = source.text
+    for decl in JAVA_OPTIONAL_DECL.finditer(text):
+        name = re.escape(decl.group(1))
+        if not re.search(rf"\b{name}\s*\.\s*get\s*\(", text):
+            continue
+        safe = re.search(
+            rf"\b{name}\s*\.\s*(?:isPresent|isEmpty|ifPresent|orElse|orElseThrow|map|flatMap)\b",
+            text,
+        )
+        if safe:
+            continue
+        return _violation(
+            source,
+            _line(text, decl.start()),
+            "java-optional-get",
+            "Optional.get sin chequeo lanza si esta vacio; usa orElse u orElseThrow",
+        )
+    return None
 
 
 def java_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
@@ -932,7 +1016,7 @@ def java_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
                     "System.out/err no va en un bean; usa el logger",
                 )
             )
-    out.extend(_collect(files, (_java_string_equality,)))
+    out.extend(_collect(files, (_java_string_equality, _java_optional)))
     return out
 
 

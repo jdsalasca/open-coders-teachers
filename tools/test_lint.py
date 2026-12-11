@@ -1753,6 +1753,11 @@ func Start() {
   _ = ctx
   log.Fatal("boom")
   os.Exit(1)
+  handle, err := os.Open("x")
+  if err != nil {
+    return
+  }
+  _ = handle
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
@@ -1764,6 +1769,7 @@ func Start() {
         "go-log-fatal",
         "go-context-todo",
         "go-os-exit",
+        "go-open-sin-close",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
     main_text = """package main
@@ -1794,7 +1800,7 @@ def acumula(items=[]):
 
 def corre():
     handle = open("x")
-    requests.get("https://x")
+    requests.get("https://x", verify=False)
     subprocess.run("ls", shell=True)
     try:
         pass
@@ -1817,9 +1823,17 @@ def ahora():
         "python-utcnow",
         "python-http-sin-timeout",
         "python-open-sin-with",
+        "python-verify-false",
         "python-shell-true",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
+    limpio = 'DOC = "usa verify=False solo en pruebas"\n'
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/doc.py", limpio, "python")
+    check(
+        not [violation for violation in found if violation.rule == "python-verify-false"],
+        f"un string no es codigo: {found}",
+    )
 
 
 def test_strictness_java_atrapa_salida_y_throwable() -> None:
@@ -1836,6 +1850,10 @@ class A {
     }
     new SimpleDateFormat("yyyy");
   }
+
+  String pick(Optional<String> value) {
+    return value.get();
+  }
 }
 """
     with tempfile.TemporaryDirectory() as tmp:
@@ -1847,6 +1865,7 @@ class A {
         "java-print-stack-trace",
         "java-simple-date-format",
         "java-string-igualdad",
+        "java-optional-get",
     }
     check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
 
@@ -1878,17 +1897,20 @@ def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
         "python-utcnow",
         "python-http-sin-timeout",
         "python-open-sin-with",
+        "python-verify-false",
         "python-shell-true",
         "go-http-sin-timeout",
         "go-defer-en-loop",
         "go-log-fatal",
         "go-context-todo",
         "go-os-exit",
+        "go-open-sin-close",
         "java-system-out",
         "java-catch-throwable",
         "java-print-stack-trace",
         "java-simple-date-format",
         "java-string-igualdad",
+        "java-optional-get",
         "ts-console-produccion",
         "ts-debugger",
         "rust-dbg",
