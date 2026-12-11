@@ -1733,6 +1733,179 @@ func f() {
     check("catch-vacio" in rules, f"rust: {sorted(rules)}")
 
 
+def test_strictness_go_atrapa_http_sin_timeout_y_defer_en_loop() -> None:
+    """Go reporta cliente HTTP sin timeout, defer dentro del for y log.Fatal fuera de main."""
+    text = """package service
+
+import (
+  "log"
+  "net/http"
+)
+
+func Start() {
+  client := &http.Client{}
+  for i := 0; i < 3; i++ {
+    defer client.CloseIdleConnections()
+  }
+  log.Fatal("boom")
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "internal/service/start.go", text, "go")
+    rules = {violation.rule for violation in found}
+    expected = {"go-http-sin-timeout", "go-defer-en-loop", "go-log-fatal"}
+    check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
+    main_text = """package main
+
+import "log"
+
+func main() {
+  log.Fatal("boom")
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "main.go", main_text, "go")
+    rules = {violation.rule for violation in found}
+    check("go-log-fatal" not in rules, f"log.Fatal en main es valido: {sorted(rules)}")
+
+
+def test_strictness_python_atrapa_codigo_descuidado() -> None:
+    """Python reporta default mutable, except desnudo, finally, utcnow y HTTP sin timeout."""
+    text = """import requests
+from datetime import datetime
+
+
+def acumula(items=[]):
+    return items
+
+
+def corre():
+    try:
+        requests.get("https://x")
+    except:
+        pass
+    finally:
+        return 1
+
+
+def ahora():
+    return datetime.utcnow()
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/app.py", text, "python")
+    rules = {violation.rule for violation in found}
+    expected = {
+        "python-default-mutable",
+        "python-except-desnudo",
+        "python-retorno-en-finally",
+        "python-utcnow",
+        "python-http-sin-timeout",
+    }
+    check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
+
+
+def test_strictness_java_atrapa_salida_y_throwable() -> None:
+    """Java reporta System.out, printStackTrace, catch Throwable y SimpleDateFormat."""
+    text = """@Service
+class A {
+  void f() {
+    try {
+      System.out.println("x");
+    } catch (Throwable t) {
+      t.printStackTrace();
+    }
+    new SimpleDateFormat("yyyy");
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        found = _strictness(Path(tmp), "src/main/java/app/A.java", text, "java")
+    rules = {violation.rule for violation in found}
+    expected = {
+        "java-system-out",
+        "java-catch-throwable",
+        "java-print-stack-trace",
+        "java-simple-date-format",
+    }
+    check(expected <= rules, f"faltan reglas: {sorted(expected - rules)}")
+
+
+def test_strictness_limpio_no_marca_las_reglas_nuevas() -> None:
+    """Codigo correcto de los tres lenguajes no dispara las reglas nuevas."""
+    nuevos = {
+        "python-default-mutable",
+        "python-except-desnudo",
+        "python-retorno-en-finally",
+        "python-utcnow",
+        "python-http-sin-timeout",
+        "go-http-sin-timeout",
+        "go-defer-en-loop",
+        "go-log-fatal",
+        "java-system-out",
+        "java-catch-throwable",
+        "java-print-stack-trace",
+        "java-simple-date-format",
+    }
+    casos = {
+        "python": (
+            "src/app.py",
+            """from datetime import datetime, timezone
+import requests
+
+
+def acumula(items=None):
+    return items or []
+
+
+def corre():
+    try:
+        requests.get("https://x", timeout=5)
+    except ValueError:
+        raise
+
+
+def ahora():
+    return datetime.now(timezone.utc)
+""",
+        ),
+        "go": (
+            "main.go",
+            """package main
+
+import (
+  "net/http"
+  "time"
+)
+
+func f() error {
+  client := &http.Client{Timeout: time.Second}
+  _ = client
+  return nil
+}
+""",
+        ),
+        "java": (
+            "src/main/java/app/A.java",
+            """class A {
+  void f() {
+    try {
+      log.info("x");
+    } catch (RuntimeException e) {
+      log.error("x", e);
+    }
+    DateTimeFormatter.ofPattern("yyyy");
+  }
+}
+""",
+        ),
+    }
+    for language, (relative, text) in casos.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            found = _strictness(Path(tmp), relative, text, language)
+        marcadas = {violation.rule for violation in found} & nuevos
+        check(not marcadas, f"{language}: {sorted(marcadas)}")
+
+
 def test_strictness_secretos_y_sql_por_lenguaje() -> None:
     """Secretos y SQL concatenado se detectan en los cinco lenguajes."""
     casos = {

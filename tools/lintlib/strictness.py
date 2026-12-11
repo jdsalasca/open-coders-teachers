@@ -62,6 +62,25 @@ MONEY_NAME = re.compile(
     r"(?i)(?:price|amount|money|total|cost|fee|discount|salary|balance|"
     r"precio|monto|costo|importe|tarifa)"
 )
+PY_DEF = re.compile(r"(?m)^\s*(?:async\s+)?def\s+\w+\s*\(([^)]*)\)")
+PY_MUTABLE_DEFAULT = re.compile(r"=\s*(?:\[\s*\]|\{\s*\}|(?:list|dict|set)\s*\(\s*\))")
+PY_BARE_EXCEPT = re.compile(r"(?m)^\s*except\s*:")
+PY_UTCNOW = re.compile(r"\.\s*(?:utcnow|utcfromtimestamp)\s*\(")
+PY_HTTP_CALL = re.compile(
+    r"\brequests\s*\.\s*(?:get|post|put|patch|delete|head|options|request)\s*\("
+)
+GO_HTTP_FUNC = re.compile(r"\bhttp\s*\.\s*(?:Get|Post|Head|PostForm)\s*\(")
+GO_HTTP_CLIENT = re.compile(r"&?\s*http\s*\.\s*Client\s*\{")
+GO_DEFAULT_CLIENT = re.compile(r"\bhttp\s*\.\s*DefaultClient\b")
+GO_DEFER = re.compile(r"(?m)^\s*defer\s+")
+GO_LOG_FATAL = re.compile(r"\blog\s*\.\s*Fatalf?\s*\(")
+JAVA_PRINT_STACK = re.compile(r"\.\s*printStackTrace\s*\(")
+JAVA_SYSTEM_OUT = re.compile(r"\bSystem\s*\.\s*(?:out|err)\s*\.")
+JAVA_SPRING = re.compile(
+    r"@(?:Service|Component|Repository|RestController|Controller|Configuration)\b"
+)
+JAVA_CATCH_THROWABLE = re.compile(r"catch\s*\(\s*(?:final\s+)?Throwable\b")
+JAVA_SIMPLE_DATE = re.compile(r"new\s+SimpleDateFormat\s*\(")
 TEST_PATTERNS: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     "java": (
         (re.compile(r"@Disabled(?:\s*$|\s*\(\s*\))"), "@Disabled sin motivo"),
@@ -608,6 +627,229 @@ def security_violations(files: list[SourceFile], language: str) -> list[quality.
     return out
 
 
+def _finally_jump(text: str) -> int | None:
+    """Linea de un return/break/continue dentro de un bloque finally."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"^(\s*)finally\s*:\s*$", line)
+        if not match:
+            continue
+        indent = len(match.group(1))
+        for offset in range(index + 1, len(lines)):
+            body = lines[offset]
+            if not body.strip():
+                continue
+            current = len(body) - len(body.lstrip())
+            if current <= indent:
+                break
+            if re.match(r"^\s*(?:return|break|continue)\b", body):
+                return offset + 1
+    return None
+
+
+def _go_defer_in_loop(text: str) -> int | None:
+    """Linea de un defer dentro de un for: se ejecuta al final de la funcion."""
+    depth = 0
+    loops: list[int] = []
+    for index, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        opens = stripped.count("{")
+        closes = stripped.count("}")
+        if re.match(r"^for\b", stripped):
+            loops.append(depth + opens)
+        elif loops and re.match(r"^defer\s+", stripped):
+            return index
+        depth += opens - closes
+        while loops and depth < loops[-1]:
+            loops.pop()
+    return None
+
+
+def _python_default_mutable(source: SourceFile) -> quality.Violation | None:
+    """Default mutable en la firma: se comparte entre llamadas."""
+    for match in PY_DEF.finditer(source.text):
+        if PY_MUTABLE_DEFAULT.search(match.group(1)):
+            return _violation(
+                source,
+                _line(source.text, match.start()),
+                "python-default-mutable",
+                "el default mutable se comparte entre llamadas; crea el valor adentro",
+            )
+    return None
+
+
+def _python_bare_except(source: SourceFile) -> quality.Violation | None:
+    """Un except sin tipo atrapa KeyboardInterrupt y SystemExit."""
+    match = PY_BARE_EXCEPT.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "python-except-desnudo",
+        "except desnudo atrapa KeyboardInterrupt y SystemExit; nombra la excepcion",
+    )
+
+
+def _python_finally(source: SourceFile) -> quality.Violation | None:
+    """Salir desde finally se come la excepcion."""
+    line = _finally_jump(source.text)
+    if not line:
+        return None
+    return _violation(
+        source,
+        line,
+        "python-retorno-en-finally",
+        "salir desde finally se come la excepcion; mueve el salto afuera",
+    )
+
+
+def _python_utcnow(source: SourceFile) -> quality.Violation | None:
+    """La funcion utcnow devuelve naive y esta deprecada."""
+    match = PY_UTCNOW.search(source.text)
+    if not match:
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "python-utcnow",
+        "utcnow devuelve naive y esta deprecado; usa datetime.now(timezone.utc)",
+    )
+
+
+def _python_http_timeout(source: SourceFile) -> quality.Violation | None:
+    """Llamada HTTP sin timeout explicito."""
+    for call in PY_HTTP_CALL.finditer(source.text):
+        if "timeout" in _paren_args(source.text, call.end() - 1):
+            continue
+        return _violation(
+            source,
+            _line(source.text, call.start()),
+            "python-http-sin-timeout",
+            "una llamada HTTP sin timeout puede colgar el proceso; pasa timeout=",
+        )
+    return None
+
+
+def python_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
+    """Defaults mutables, except desnudo, salto en finally, utcnow y HTTP sin timeout."""
+    checks = (
+        _python_default_mutable,
+        _python_bare_except,
+        _python_finally,
+        _python_utcnow,
+        _python_http_timeout,
+    )
+    out: list[quality.Violation] = []
+    for source in files:
+        for check in checks:
+            violation = check(source)
+            if violation is not None:
+                out.append(violation)
+    return out
+
+
+def _go_http_timeout(source: SourceFile) -> quality.Violation | None:
+    """Cliente HTTP sin Timeout o uso del cliente por defecto."""
+    text = source.text
+    candidates: list[int] = []
+    for match in GO_HTTP_CLIENT.finditer(text):
+        open_at = text.find("{", match.start())
+        if open_at < 0 or "Timeout" in _block(text, open_at):
+            continue
+        candidates.append(match.start())
+        break
+    for pattern in (GO_HTTP_FUNC, GO_DEFAULT_CLIENT):
+        found = pattern.search(text)
+        if found:
+            candidates.append(found.start())
+    if not candidates:
+        return None
+    return _violation(
+        source,
+        _line(text, min(candidates)),
+        "go-http-sin-timeout",
+        "el cliente HTTP no define Timeout y la llamada puede colgar; define Timeout",
+    )
+
+
+def _go_defer(source: SourceFile) -> quality.Violation | None:
+    """Un defer dentro de un for se acumula hasta salir de la funcion."""
+    line = _go_defer_in_loop(source.text)
+    if not line:
+        return None
+    return _violation(
+        source,
+        line,
+        "go-defer-en-loop",
+        "el defer dentro del for se acumula hasta salir de la funcion",
+    )
+
+
+def _go_log_fatal(source: SourceFile) -> quality.Violation | None:
+    """log.Fatal fuera de main corta el proceso sin correr los defer."""
+    match = GO_LOG_FATAL.search(source.text)
+    if not match or re.search(r"(?m)^package\s+main\b", source.text):
+        return None
+    return _violation(
+        source,
+        _line(source.text, match.start()),
+        "go-log-fatal",
+        "log.Fatal corta el proceso sin correr los defer; devuelve el error",
+    )
+
+
+def go_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
+    """Cliente HTTP sin timeout, defer en loop y log.Fatal fuera de main."""
+    checks = (_go_http_timeout, _go_defer, _go_log_fatal)
+    out: list[quality.Violation] = []
+    for source in files:
+        for check in checks:
+            violation = check(source)
+            if violation is not None:
+                out.append(violation)
+    return out
+
+
+def java_hygiene_violations(files: list[SourceFile]) -> list[quality.Violation]:
+    """printStackTrace, System.out en un bean, catch Throwable y SimpleDateFormat."""
+    reglas = (
+        (
+            JAVA_PRINT_STACK,
+            "java-print-stack-trace",
+            "printStackTrace no va a produccion; loguea con el logger",
+        ),
+        (
+            JAVA_CATCH_THROWABLE,
+            "java-catch-throwable",
+            "catch (Throwable) atrapa Error; atrapa la excepcion concreta",
+        ),
+        (
+            JAVA_SIMPLE_DATE,
+            "java-simple-date-format",
+            "SimpleDateFormat no es thread-safe; usa DateTimeFormatter",
+        ),
+    )
+    out: list[quality.Violation] = []
+    for source in files:
+        for pattern, rule, message in reglas:
+            match = pattern.search(source.text)
+            if match:
+                out.append(_violation(source, _line(source.text, match.start()), rule, message))
+        # En una CLI imprimir es la salida; en un bean de Spring es un error.
+        printed = JAVA_SYSTEM_OUT.search(source.text)
+        if printed and JAVA_SPRING.search(source.text):
+            out.append(
+                _violation(
+                    source,
+                    _line(source.text, printed.start()),
+                    "java-system-out",
+                    "System.out/err no va en un bean; usa el logger",
+                )
+            )
+    return out
+
+
 def analyze(root: Path, language: str) -> list[quality.Violation]:
     """Corre las reglas de exigencia de un lenguaje dentro del proyecto."""
     files = discover(root, language)
@@ -618,6 +860,11 @@ def analyze(root: Path, language: str) -> list[quality.Violation]:
     out.extend(empty_catch_violations(main, language))
     if language == "python":
         out.extend(identity_violations(main, language))
+        out.extend(python_hygiene_violations(main))
+    elif language == "go":
+        out.extend(go_hygiene_violations(main))
+    elif language == "java":
+        out.extend(java_hygiene_violations(main))
     out.extend(static_state_violations(main, language))
     if language != "python":
         out.extend(commented_code_violations(main, language))
