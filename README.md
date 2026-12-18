@@ -562,8 +562,8 @@ crates de un workspace Rust se funden para no repetir clippy.
 | `package.json` | ESLint + Stylelint + dependency-cruiser + capas + JSDoc + tests |
 | `go.mod` | golangci-lint + capas + tests |
 | `pyproject.toml`, `requirements.txt` | ruff + capas + tests |
-| `pom.xml` | Checkstyle + PMD + analizador de arquitectura/DTO/Spring/tests + Semgrep |
-| `build.gradle`, `build.gradle.kts` | Analizador de arquitectura/DTO/Spring/tests + Semgrep (sin Checkstyle/PMD) |
+| `pom.xml` | Checkstyle + PMD + analizador de arquitectura/DTO/Spring/tests + Semgrep (+ Spotless si lo declara) |
+| `build.gradle`, `build.gradle.kts` | Analizador de arquitectura/DTO/Spring/tests + Semgrep (sin Checkstyle/PMD ni Spotless Maven) |
 | `Cargo.toml` | `cargo fmt` + clippy de diseño + `missing_docs` + capas + tests |
 | `project.godot` | `gdlint` + `gdformat --check` |
 
@@ -590,11 +590,12 @@ no ejecuta `tsc` ni los tests del proyecto externo (necesita sus dependencias);
 los tests se revisan de forma estática (existencia, tamaño y aserciones), no se
 ejecutan ni se mide cobertura. Java se revisa con Checkstyle, PMD, un analizador
 de arquitectura/DTO/tests y Semgrep; Gradle conserva el analizador y Semgrep,
-pero no Checkstyle/PMD. Rust se revisa sin ejecutar tests ni cobertura; clippy
-exige documentación pública. Godot depende de `gdtoolkit` y su parser puede no
-entender sintaxis nueva. No hay escaneo de secretos ni soporte específico de
-C/C++, C# o Kotlin. Un resultado `2` significa "no pude verificar", nunca "está
-limpio".
+pero no Checkstyle/PMD ni Spotless Maven. Spotless solo se ejecuta si el
+`pom.xml` lo declara y su ausencia no deja el proyecto incompleto. Rust se
+revisa sin ejecutar tests ni cobertura; clippy exige documentación pública.
+Godot depende de `gdtoolkit` y su parser puede no entender sintaxis nueva. No hay
+escaneo de secretos ni soporte específico de C/C++, C# o Kotlin. Un resultado `2`
+significa "no pude verificar", nunca "está limpio".
 
 ## Política propia (Semgrep)
 

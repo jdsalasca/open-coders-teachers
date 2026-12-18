@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import cast
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -2774,6 +2775,81 @@ def test_java_spring_solo_con_imports() -> None:
         path.write_text("package app.web;\n\npublic class TaskController {\n}\n", encoding="utf-8")
         found = java_quality.analyze(root)
     check(not any(violation.rule == "spring-controller" for violation in found), str(found))
+
+
+def _proyecto_java_gradle(repo: Path, build_file: str = "build.gradle") -> None:
+    """Proyecto Java Gradle minimo y limpio para validar el baseline portable."""
+    (repo / build_file).write_text("plugins {\n    id 'java'\n}\n", encoding="utf-8")
+    main = repo / "src" / "main" / "java" / "app"
+    test = repo / "src" / "test" / "java" / "app"
+    main.mkdir(parents=True)
+    test.mkdir(parents=True)
+    (main / "Greeting.java").write_text(
+        "package app;\n\npublic final class Greeting {\n"
+        "  private Greeting() {}\n\n"
+        '  public static String hello() {\n    return "hola";\n  }\n}\n',
+        encoding="utf-8",
+    )
+    (test / "GreetingTest.java").write_text(
+        "package app;\n\n"
+        "import static org.junit.jupiter.api.Assertions.assertEquals;\n"
+        "import org.junit.jupiter.api.Test;\n\n"
+        "class GreetingTest {\n"
+        "  @Test\n"
+        "  void hello() {\n"
+        '    assertEquals("hola", Greeting.hello());\n'
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+
+def test_java_gradle_valida_completo_sin_pom() -> None:
+    """Gradle sin pom ni Spotless completa el baseline, no queda incompleto."""
+    for build_file in ("build.gradle", "build.gradle.kts"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _proyecto_java_gradle(root, build_file)
+            files = sorted(str(path) for path in root.rglob("*.java"))
+            project = lint.Project("java", root, files)
+            with mock.patch.object(portable_quality, "run_json_result", return_value=(0, [])):
+                status, violations, _warnings = portable_quality.validate_project(
+                    project, root, fix=False
+                )
+            reglas = [violation.rule for violation in violations]
+        check(status == 0, f"{build_file}: status={status}, reglas={reglas}")
+
+
+def test_java_maven_sin_spotless_no_es_incompleto() -> None:
+    """Maven sin Spotless no queda incompleto por un formatter no declarado."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "pom.xml").write_text("<project/>\n", encoding="utf-8")
+        project = lint.Project("java", root, [])
+        status, found = portable_quality._format_java(project, root, fix=False)
+    check(status == 0 and not found, f"status={status}, hallazgos={found}")
+
+
+def test_java_sin_manifiesto_sigue_incompleto() -> None:
+    """Sin pom ni Gradle no hay baseline Java que verificar."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        project = lint.Project("java", root, [])
+        status, found = portable_quality._format_java(project, root, fix=False)
+    check(status == 2 and not found, f"status={status}, hallazgos={found}")
+
+
+def test_verify_gradle_sin_wrapper_usa_gradle_del_sistema() -> None:
+    """Gradle sin wrapper declara el comando del sistema para --verify."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "build.gradle.kts").write_text("", encoding="utf-8")
+        project = lint.Project("java", root, [])
+        commands = portable_quality._native_commands(project)
+        missing = portable_quality._missing_tests(project, commands)
+        labels = [command.label for command in commands]
+    check("gradle test" in labels, str(labels))
+    check(missing is None, str(missing))
 
 
 def test_verify_cero_tests_python() -> None:

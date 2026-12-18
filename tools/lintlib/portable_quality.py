@@ -543,19 +543,29 @@ def maven_check(
     return (0 if code == 0 else 1), violations
 
 
+def _java_build_tool(folder: Path) -> str | None:
+    """Sistema de build del proyecto Java: Maven, Gradle o ninguno."""
+    if (folder / "pom.xml").is_file():
+        return "maven"
+    if any((folder / name).is_file() for name in ("build.gradle", "build.gradle.kts")):
+        return "gradle"
+    return None
+
+
 def java_violations(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
-    """Arquitectura, DTOs, Spring, Checkstyle, PMD y Semgrep para Java."""
+    """Arquitectura, DTOs, Spring, Semgrep y Checkstyle/PMD para Maven."""
     del fix
     status = 0
     prefix = project_prefix(project, root)
     out = prefixed(java_quality.analyze(project.folder), prefix)
     out.extend(abstractions.analyze(project.folder, "java", prefix))
-    if (project.folder / "pom.xml").is_file():
+    build_tool = _java_build_tool(project.folder)
+    if build_tool == "maven":
         for check in (CHECKSTYLE, PMD):
             check_status, found = maven_check(check, project, root)
             status = max(status, check_status)
             out.extend(found)
-    else:
+    elif build_tool is None:
         status = 2
     semgrep = run_json_result(
         Command(["semgrep"], report="semgrep-json"),
@@ -712,12 +722,15 @@ def _format_node(project: Project, root: Path, fix: bool) -> tuple[int, list[qua
 
 
 def _format_java(project: Project, root: Path, fix: bool) -> tuple[int, list[quality.Violation]]:
-    """Spotless de Maven, solo si el pom lo declara."""
-    pom = project.folder / "pom.xml"
-    if not pom.is_file() or "spotless-maven-plugin" not in pom.read_text(
-        encoding="utf-8", errors="replace"
-    ):
+    """Spotless de Maven solo si el pom lo declara; Gradle no exige formatter Maven."""
+    build_tool = _java_build_tool(project.folder)
+    if build_tool == "gradle":
+        return 0, []
+    if build_tool != "maven":
         return 2, []
+    pom = project.folder / "pom.xml"
+    if "spotless-maven-plugin" not in pom.read_text(encoding="utf-8", errors="replace"):
+        return 0, []
     goal = "spotless:apply" if fix else "spotless:check"
     code, output = exec_external(["mvn", "-q", "-B", goal], project.folder)
     if code is None:
@@ -1021,7 +1034,7 @@ REQUIRED_TESTS = {
     "node": ("npm test",),
     "go": ("go test",),
     "rust": ("cargo test",),
-    "java": ("mvn test", "gradlew test"),
+    "java": ("mvn test", "gradlew test", "gradle test"),
     "godot": ("godot tests",),
 }
 
@@ -1387,6 +1400,8 @@ def _java_commands(folder: Path) -> list[NativeCommand]:
         out.append(NativeCommand("mvn test", ("mvn", "-q", "-B", "test")))
     if (folder / "gradlew").is_file():
         out.append(NativeCommand("gradlew test", ("./gradlew", "test", "-q")))
+    elif any((folder / name).is_file() for name in ("build.gradle", "build.gradle.kts")):
+        out.append(NativeCommand("gradle test", ("gradle", "test", "-q")))
     return out
 
 

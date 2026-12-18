@@ -125,9 +125,13 @@ aprobar.
 
 Cada adaptador declara su formatter y lo ejecuta en modo comprobación:
 Ruff Format (Python), `gofmt` (Go), Prettier (Node, si está en el proyecto),
-Spotless (Java, si el `pom.xml` lo declara) y `cargo fmt` (Rust). Si el
-formatter no está declarado, el resultado es `incompleto`; `--fix` lo aplica y
-una segunda corrida no debe generar diff.
+`cargo fmt` (Rust) y Spotless (Java, cuando el `pom.xml` lo declara). Si el
+formatter de Python, Go, Node o Rust no está declarado, el resultado es
+`incompleto`; `--fix` lo aplica y una segunda corrida no debe generar diff.
+En Java, un proyecto Maven sin `spotless-maven-plugin` y un proyecto Gradle no
+quedan incompletos por formato: Maven sin Spotless conserva Checkstyle/PMD y el
+analizador, y Gradle se valida con el analizador Java y Semgrep (sin
+Checkstyle/PMD ni Spotless Maven).
 
 El análisis estructural suma métricas por rutina, no solo por archivo: una
 función, constructor, callback o componente de más de 40 líneas bloquea como
